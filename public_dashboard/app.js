@@ -837,7 +837,7 @@ async function loadBench() {
   }
   const runs = comparisonRuns(state.bench);
   if (!runs.length) {
-    clear(body, h("div", { class: "tile" }, h("div", { class: "tb empty", text: "No benchmark comparison of Luna, clef-flash, and Jev yet." })));
+    clear(body, h("div", { class: "tile" }, h("div", { class: "tb empty", text: "No benchmark comparison of Luna, clef-flash, and Jev yet." })), stageRunTile());
     return;
   }
   if (!state.benchRun || !runs.some((r) => r.id === state.benchRun)) state.benchRun = runs[runs.length - 1].id;
@@ -868,7 +868,8 @@ function renderBench() {
     matrixTile(run, models),
     h("section", { class: "bento" }, pipelineTile(run), extrasTile(run)),
     costTile(models),
-    runHistoryTile());
+    runHistoryTile(),
+    stageRunTile());
 }
 
 function leaderboard(models, prev) {
@@ -1080,6 +1081,50 @@ function costTile(models) {
   return h("section", { class: "tile" },
     h("div", { class: "th" }, h("h2", { text: "Tokens and cost" })),
     h("div", { class: "tb" }, h("div", { class: "hbars" }, ...rows)));
+}
+
+// A run that scored every stage (Scout, Triage, Analyst) on its own case set.
+// It is shown apart from the Luna, clef-flash, and Jev comparison and never ranked with it.
+function stageRuns(bench) {
+  return ((bench && bench.runs) || []).filter((run) => run.pipeline && Array.isArray(run.pipeline.stages) && run.pipeline.stages.length);
+}
+const STAGE_MODEL_LABELS = { "claude-haiku-5-5": "Claude Haiku 5.5", "claude-sonnet-5-5": "Claude Sonnet 5.5", "claude-opus-5-5": "Claude Opus 5.5" };
+function stageModelLabel(id) { const key = String(id || ""); return STAGE_MODEL_LABELS[key] || key || "—"; }
+function stageRunTile() {
+  const runs = stageRuns(state.bench);
+  if (!runs.length) return null;
+  const run = runs[runs.length - 1];
+  const p = run.pipeline;
+  const num = (v) => typeof v === "number";
+  const of = (a, b) => (num(a) && num(b) && b ? n(a) + " of " + n(b) + " (" + pct(a / b) + ")" : "—");
+  const ofPlain = (a, b) => (num(a) && num(b) ? n(a) + " of " + n(b) : "—");
+  const money = (v) => (num(v) ? usd(v, 2) : "—");
+  const per = (v) => (num(v) ? usd(v, 3) : "—");
+  const row = (label, model, st) => h("tr", {},
+    h("td", {}, h("b", { text: label })),
+    h("td", { text: model }),
+    h("td", { class: "num mono", text: of(st.bad_caught, p.bad_n) }),
+    h("td", { class: "num mono", text: ofPlain(st.clean_flagged, p.clean_n) }),
+    h("td", { class: "num mono", text: num(st.calls) ? n(st.calls) : "—" }),
+    h("td", { class: "num mono", text: money(st.usd) }),
+    h("td", { class: "num mono", text: per(st.usd_per_release) }));
+  const rows = p.stages.filter((st) => st && typeof st === "object").map((st) => row(String(st.stage || "—"), stageModelLabel(st.model), st));
+  if (p.end_to_end && typeof p.end_to_end === "object") rows.push(row("End to end", "", p.end_to_end));
+  const notes = [];
+  if (num(p.bad_n) && num(p.clean_n)) {
+    const split = num(p.bad_npm) && num(p.bad_pypi) ? " (" + n(p.bad_npm) + " npm, " + n(p.bad_pypi) + " PyPI)" : "";
+    notes.push("Different case set from the Luna, clef-flash, and Jev comparison: " + n(p.bad_n) + " known-bad releases" + split + " and " + n(p.clean_n) + " known-good releases. Do not compare the two tables as a head-to-head result.");
+  }
+  if (num(p.deferred_bad)) notes.push("Scout could not finish " + n(p.deferred_bad) + " known-bad and " + n(p.deferred_clean || 0) + " known-good releases, mostly because of API rate limits. In production these are tried again. Here they count as not caught.");
+  notes.push("Scout scores use the scoring file made for Jev. It was not fitted to Claude Haiku.");
+  notes.push("Triage and Analyst cost per release is per release sent to that stage. Costs include reruns of failed calls.");
+  return h("section", { class: "tile" },
+    h("div", { class: "th" }, h("h2", { text: "Claude models (API)" }), h("span", { class: "hint", text: "Scout, Triage, and Analyst on their own case set · run " + (run.run_date || run.id) })),
+    h("div", { class: "tb" },
+      h("div", { class: "tablewrap" }, h("table", { class: "grid" },
+        h("thead", {}, h("tr", {}, ...["Stage", "Model", "Known-bad caught", "Known-good flagged", "Calls", "Cost", "$ / release"].map((t, i) => h("th", { class: i >= 2 ? "num" : null, text: t })))),
+        h("tbody", {}, ...rows))),
+      h("ul", { class: "notes" }, ...notes.map((t) => h("li", { text: t })))));
 }
 
 function runHistoryTile() {
