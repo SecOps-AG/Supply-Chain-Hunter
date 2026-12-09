@@ -190,3 +190,46 @@ test("a clef decision model on the pipeline is labeled clef-flash", async () => 
   assert.equal(page.ctx.shownDecisionModel("clef"), "clef-flash");
   assert.equal(page.ctx.shownDecisionModel("Clef"), "clef-flash");
 });
+
+function stageRun() {
+  return {
+    id: "stage-run",
+    run_date: "2026-12-08",
+    corpus: "stage-set",
+    models: [row("claude-haiku", { cases: 291, bad_n: 271, clean_n: 20, catch: 228, false_flags: 0 })],
+    pipeline: {
+      bad_n: 271, clean_n: 20, bad_npm: 228, bad_pypi: 43, deferred_bad: 27, deferred_clean: 1,
+      stages: [
+        { stage: "Scout", model: "claude-haiku-5-5", bad_caught: 228, clean_flagged: 0, calls: 2673, usd: 4.65, usd_per_release: 0.016 },
+        { stage: "Triage", model: "claude-sonnet-5-5", bad_caught: 215, clean_flagged: 0, calls: 259, usd: 17.84, usd_per_release: 0.078 },
+        { stage: "Analyst", model: "claude-opus-5-5", bad_caught: 214, clean_flagged: 0, calls: 224, usd: 32.11, usd_per_release: 0.149 },
+      ],
+      end_to_end: { bad_caught: 214, clean_flagged: 0, calls: 3156, usd: 54.6, usd_per_release: 0.188 },
+    },
+  };
+}
+
+test("a stage run shows apart from the comparison, with its case-set note", async () => {
+  const doc = benchDoc();
+  doc.runs.push(stageRun());
+  const page = loadPage(doc);
+  await page.ctx.loadBench();
+  const text = page.byId["bench-body"].textContent;
+  assert.match(text, /Luna caught 27 of 27 bad/);
+  assert.match(text, /Claude models \(API\)/);
+  assert.match(text, /Claude Haiku 5\.5/);
+  assert.match(text, /228 of 271 \(84\.1%\)/);
+  assert.match(text, /214 of 271 \(79\.0%\)/);
+  assert.match(text, /0 of 20/);
+  assert.match(text, /Different case set from the Luna, clef-flash, and Jev comparison: 271 known-bad releases \(228 npm, 43 PyPI\) and 20 known-good releases/);
+  assert.match(text, /could not finish 27 known-bad and 1 known-good/);
+  assert.match(text, /\$54\.60/);
+});
+
+test("a stage run alone still shows when there is no comparison", async () => {
+  const page = loadPage({ configured: true, production_scout: "jev", error: null, runs: [stageRun()] });
+  await page.ctx.loadBench();
+  const text = page.byId["bench-body"].textContent;
+  assert.match(text, /No benchmark comparison of Luna, clef-flash, and Jev yet\./);
+  assert.match(text, /Claude models \(API\)/);
+});
