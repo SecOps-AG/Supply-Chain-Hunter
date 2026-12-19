@@ -220,3 +220,13 @@ def test_list_owner_repos_pages_and_skips_forks_and_archived(github):
     assert list_owner_repos(client, user="someone") == ["someone/x"]
     with pytest.raises(ValueError):
         list_owner_repos(client, org="nobody")
+
+
+def test_an_http_error_is_reported_once_with_the_repo_name(tmp_path, github):
+    fake, client = github
+    fake.route("/repos/acme/web", 500, b"oops")
+    db = Database(tmp_path / "hunter.sqlite3")
+    report = scan_repos(db, client, ["acme/web"])
+    assert report.partial
+    assert report.warnings == ["acme/web: HTTP 500"]
+    db.close()

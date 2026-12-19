@@ -256,7 +256,8 @@ def scan_repos(
             break
         except FeedError as exc:
             report.partial = True
-            report.warnings.append(f"{repo}: {exc}")
+            message = str(exc)
+            report.warnings.append(message if message.startswith(f"{repo}:") else f"{repo}: {message}")
             log.warning("github repo scan failed for %s: %s", repo, exc)
     if not dry_run and report.new_names:
         prime_new_names(db, report.new_names)
