@@ -64,6 +64,7 @@ class ImportReport:
     dry_run: bool = False
     new_names: list[tuple[str, str]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    removed_sources: list[str] = field(default_factory=list)
 
     @property
     def components(self) -> int:
@@ -77,6 +78,7 @@ class ImportReport:
             "components": self.components,
             "new_names": [list(pair) for pair in self.new_names],
             "warnings": list(self.warnings),
+            "removed_sources": list(self.removed_sources),
         }
 
 

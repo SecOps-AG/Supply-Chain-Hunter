@@ -35,6 +35,9 @@ FORMATS = (
     "spdx",
     "plain",
     "workflow",
+    "osv-scanner",
+    "trivy",
+    "syft-json",
 )
 FORMAT_HELP = {
     "npm-lock": "package-lock.json / npm-shrinkwrap.json (lockfile v1, v2, v3)",
@@ -50,6 +53,9 @@ FORMAT_HELP = {
     "spdx": "SPDX JSON SBOM (purl external references)",
     "plain": "one package per line: '<eco> <name> [version]', '<eco>:<name>[@version]' or a pkg: purl",
     "workflow": "GitHub workflow or action.yml 'uses:' lines",
+    "osv-scanner": "OSV-Scanner JSON report (run it with --all-packages for the full inventory)",
+    "trivy": "Trivy JSON report (run it with --list-all-pkgs for the full inventory)",
+    "syft-json": "Syft's own JSON output (syft -o json)",
 }
 
 NPM_DEP_MAPS = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
@@ -589,8 +595,16 @@ def parse_cyclonedx(text: str) -> ParseResult:
     return out.result
 
 
+def _unwrap_github_sbom(data: dict) -> dict:
+    """GitHub's dependency-graph export is ``{"sbom": {SPDX document}}``."""
+    inner = data.get("sbom")
+    if "spdxVersion" not in data and isinstance(inner, dict) and "spdxVersion" in inner:
+        return inner
+    return data
+
+
 def parse_spdx(text: str) -> ParseResult:
-    data = _strict_json(text, "spdx")
+    data = _unwrap_github_sbom(_strict_json(text, "spdx"))
     out = _Collector("spdx")
     packages = data.get("packages")
     if not isinstance(packages, list):
@@ -690,6 +704,131 @@ def parse_workflow(text: str) -> ParseResult:
     return out.result
 
 
+# --- scanner reports -----------------------------------------------------------
+
+# OSV ecosystem names (https://ossf.github.io/osv-schema/) for the ecosystems Hunter watches.
+_OSV_ECOSYSTEMS = {
+    "npm": "npm",
+    "pypi": "pypi",
+    "rubygems": "rubygems",
+    "crates.io": "crates",
+    "github actions": ACTIONS_ECOSYSTEM,
+}
+# Trivy result types, for a package that carries no purl.
+_TRIVY_TYPES = {
+    "npm": "npm",
+    "yarn": "npm",
+    "pnpm": "npm",
+    "bun": "npm",
+    "node-pkg": "npm",
+    "pip": "pypi",
+    "pipenv": "pypi",
+    "poetry": "pypi",
+    "uv": "pypi",
+    "python-pkg": "pypi",
+    "bundler": "rubygems",
+    "gemspec": "rubygems",
+    "cargo": "crates",
+    "rust-binary": "crates",
+}
+_TRIVY_RELATIONSHIP = {"direct": 1, "indirect": 0}
+MAX_REPORT_ITEMS = 500_000
+
+
+def _osv_like(data: dict) -> bool:
+    results = data.get("results")
+    return isinstance(results, list) and any(
+        isinstance(item, dict) and isinstance(item.get("packages"), list) for item in results
+    )
+
+
+def parse_osv_scanner(text: str) -> ParseResult:
+    data = _strict_json(text, "osv-scanner")
+    out = _Collector("osv-scanner")
+    results = data.get("results") if isinstance(data.get("results"), list) else []
+    walked = 0
+    for result in results:
+        if not isinstance(result, dict) or not isinstance(result.get("packages"), list):
+            continue
+        for entry in result["packages"]:
+            walked += 1
+            if walked > MAX_REPORT_ITEMS:
+                out.warn(f"stopped after {MAX_REPORT_ITEMS} packages")
+                return out.result
+            package = entry.get("package") if isinstance(entry, dict) else None
+            if not isinstance(package, dict):
+                out.skip()
+                continue
+            ecosystem = _OSV_ECOSYSTEMS.get(str(package.get("ecosystem") or "").strip().lower())
+            if ecosystem is None:
+                out.skip()
+                continue
+            out.add(component(ecosystem, str(package.get("name") or ""), str(package.get("version") or ""), None))
+    return out.result
+
+
+def _trivy_like(data: dict) -> bool:
+    return isinstance(data.get("Results"), list) and ("SchemaVersion" in data or "ArtifactName" in data)
+
+
+def parse_trivy(text: str) -> ParseResult:
+    data = _strict_json(text, "trivy")
+    out = _Collector("trivy")
+    results = data.get("Results") if isinstance(data.get("Results"), list) else []
+    vulnerable_only = False
+    walked = 0
+    for result in results:
+        if not isinstance(result, dict):
+            continue
+        packages = result.get("Packages")
+        if not isinstance(packages, list):
+            if result.get("Vulnerabilities"):
+                vulnerable_only = True
+            continue
+        by_type = _TRIVY_TYPES.get(str(result.get("Type") or "").strip().lower())
+        for package in packages:
+            walked += 1
+            if walked > MAX_REPORT_ITEMS:
+                out.warn(f"stopped after {MAX_REPORT_ITEMS} packages")
+                return out.result
+            if not isinstance(package, dict):
+                out.skip()
+                continue
+            direct = _TRIVY_RELATIONSHIP.get(str(package.get("Relationship") or "").lower())
+            identifier = package.get("Identifier") if isinstance(package.get("Identifier"), dict) else {}
+            purl = identifier.get("PURL")
+            if isinstance(purl, str) and purl.strip():
+                found = parse_purl(purl, direct)
+                out.add(found)
+                continue
+            if by_type is None:
+                out.skip()
+                continue
+            out.add(component(by_type, str(package.get("Name") or ""), str(package.get("Version") or ""), direct))
+    if vulnerable_only and not out.result.components:
+        out.warn("this report lists only vulnerable packages; run trivy with --list-all-pkgs for the full inventory")
+    return out.result
+
+
+def _syft_like(data: dict) -> bool:
+    if not isinstance(data.get("artifacts"), list):
+        return False
+    descriptor = data.get("descriptor") if isinstance(data.get("descriptor"), dict) else {}
+    return str(descriptor.get("name") or "").lower() == "syft" or "artifactRelationships" in data
+
+
+def parse_syft_json(text: str) -> ParseResult:
+    data = _strict_json(text, "syft-json")
+    out = _Collector("syft-json")
+    artifacts = data.get("artifacts") if isinstance(data.get("artifacts"), list) else []
+    for artifact in artifacts[:MAX_REPORT_ITEMS]:
+        purl = artifact.get("purl") if isinstance(artifact, dict) else None
+        out.add(parse_purl(purl) if isinstance(purl, str) else None)
+    if len(artifacts) > MAX_REPORT_ITEMS:
+        out.warn(f"stopped after {MAX_REPORT_ITEMS} packages")
+    return out.result
+
+
 # --- detection ---------------------------------------------------------------
 
 PARSERS = {
@@ -706,6 +845,9 @@ PARSERS = {
     "spdx": parse_spdx,
     "plain": parse_plain,
     "workflow": parse_workflow,
+    "osv-scanner": parse_osv_scanner,
+    "trivy": parse_trivy,
+    "syft-json": parse_syft_json,
 }
 
 
@@ -745,8 +887,14 @@ def detect_format(text: str, filename: str = "") -> str | None:
             return "npm-lock"
         if str(data.get("bomFormat") or "") == "CycloneDX":
             return "cyclonedx"
-        if "spdxVersion" in data:
+        if "spdxVersion" in _unwrap_github_sbom(data):
             return "spdx"
+        if _trivy_like(data):
+            return "trivy"
+        if _syft_like(data):
+            return "syft-json"
+        if _osv_like(data):
+            return "osv-scanner"
         if isinstance(data.get("_meta"), dict) and ("default" in data or "develop" in data):
             return "pipfile-lock"
         if "name" in data or any(isinstance(data.get(key), dict) for key in NPM_DEP_MAPS):

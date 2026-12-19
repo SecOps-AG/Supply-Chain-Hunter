@@ -74,16 +74,21 @@ Commands:
 
 ## Your watchlist
 
-Hunter can watch the packages your own environment uses. `hunter watchlist import` reads `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `package.json`, `requirements*.txt`, `poetry.lock`, `uv.lock`, `Pipfile.lock`, CycloneDX and SPDX JSON SBOMs, GitHub workflow files and plain lists. It only parses the text: nothing is installed or run, and a version range is stored without a version.
+Hunter can watch the packages your own environment uses. `hunter watchlist import` reads `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `package.json`, `requirements*.txt`, `poetry.lock`, `uv.lock`, `Pipfile.lock`, CycloneDX and SPDX JSON SBOMs, GitHub workflow files and plain lists. It also reads OSV-Scanner, Trivy and Syft JSON reports. It only parses the text: nothing is installed or run, and a version range is stored without a version.
+
+Two read-only scanners build the list for you: `watchlist scan-host` lists the packages installed on a machine, and `watchlist github` reads the package files of GitHub repos without cloning them.
 
 ```bash
 python -m hunter watchlist import ./my-repo --source my-repo --dry-run   # see what would be stored
 python -m hunter watchlist import ./my-repo --source my-repo
+python -m hunter watchlist scan-host                                      # this machine
+python -m hunter watchlist github --org my-org                            # every repo in an org
+python -m hunter watchlist where npm left-pad 1.3.0                       # which machines and repos list it
 python -m hunter watchlist status
 HUNTER_WATCH_MODE=watched python -m hunter serve                          # poll and alert only on your packages
 ```
 
-By default (`HUNTER_WATCH_MODE=all`) your packages are added to the popular lists. With `HUNTER_WATCH_MODE=watched`, Hunter polls only your packages, and the webhook sends only for them. Alerts for your packages say whether your files pin the confirmed version. While a watchlist exists, the public feed and public dashboard do not publish, so your package list stays on the machine. Details are in [docs/watchlist.md](docs/watchlist.md).
+By default (`HUNTER_WATCH_MODE=all`) your packages are added to the popular lists. With `HUNTER_WATCH_MODE=watched`, Hunter polls only your packages, and the webhook sends only for them. Alerts for your packages say whether your files pin the confirmed version, and which machines and repos list it. While a watchlist exists, the public feed and public dashboard do not publish, so your package list stays on the machine. Details are in [docs/watchlist.md](docs/watchlist.md).
 
 ## Configuration
 
