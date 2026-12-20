@@ -13,6 +13,9 @@ from hunter.registry import parse_time
 STALE_AFTER = timedelta(days=7)
 MAX_PINNED_SHOWN = 10
 MAX_SOURCES_SHOWN = 5
+MAX_ASSETS_SHOWN = 10
+HOST_PREFIX = "host:"
+GITHUB_PREFIX = "github:"
 PUBLIC_BLOCKED = "disabled: private watchlist present"
 
 
@@ -21,6 +24,23 @@ def alert_in_scope(db: Database, config, ecosystem: str, name: str) -> bool:
     if getattr(config, "alert_scope", "all") != "watched":
         return True
     return (name.lower() if ecosystem in CASE_FOLDED else name) in db.user_watch_names(ecosystem)
+
+
+def asset_of(label: str) -> str:
+    """The machine or repo a source label belongs to.
+
+    ``host:web-01/pypi:...`` -> ``host:web-01``; ``github:acme/api/path`` -> ``github:acme/api``.
+    Any other label is its own asset.
+    """
+    text = str(label or "")
+    if text.startswith(HOST_PREFIX):
+        head = text.split("/", 1)[0]
+        return head if len(head) > len(HOST_PREFIX) else text
+    if text.startswith(GITHUB_PREFIX):
+        parts = text[len(GITHUB_PREFIX) :].split("/")
+        if len(parts) >= 2 and parts[0] and parts[1]:
+            return f"{GITHUB_PREFIX}{parts[0]}/{parts[1]}"
+    return text
 
 
 def is_stale(stamp: str | None, now=None) -> bool:
@@ -62,18 +82,54 @@ def watch_context(db: Database, ecosystem: str, name: str, version: str, now=Non
                 tag_ref = True
     else:
         exact = version in pinned
+    assets = sorted({asset_of(str(entry.get("source") or "")) for entry in entries if entry.get("source")})
     context = {
         "listed": True,
         "direct": any(entry.get("direct") == 1 for entry in entries),
         "pinned_versions": pinned[:MAX_PINNED_SHOWN],
         "exact_match": exact,
         "sources": sources[:MAX_SOURCES_SHOWN],
+        "assets": assets[:MAX_ASSETS_SHOWN],
         "oldest_import_at": oldest,
         "stale": is_stale(oldest, now),
     }
     if tag_ref:
         context["tag_ref"] = True
     return context
+
+
+def where_used(db: Database, ecosystem: str, name: str, version: str = "") -> dict:
+    """Every asset and source that lists a package, for "do we use this?".
+
+    ``exact_match`` is None when no version was asked about. Version matching is
+    plain text, as for alerts.
+    """
+    stored = name.lower() if ecosystem in CASE_FOLDED else name
+    entries = db.user_watch_entries(ecosystem, stored)
+    assets: dict[str, list[dict]] = {}
+    for entry in entries:
+        source = str(entry.get("source") or "")
+        assets.setdefault(asset_of(source), []).append(
+            {
+                "source": source,
+                "version": str(entry.get("version") or ""),
+                "direct": entry.get("direct"),
+                "imported_at": entry.get("imported_at"),
+            }
+        )
+    rows = []
+    for asset in sorted(assets):
+        sources = assets[asset]
+        exact = None if not version else any(item["version"] == version for item in sources)
+        rows.append({"asset": asset, "exact_match": exact, "sources": sources})
+    return {
+        "ecosystem": ecosystem,
+        "name": stored,
+        "version": version,
+        "listed": bool(entries),
+        "exact_match": None if not version else any(row["exact_match"] for row in rows),
+        "assets": rows,
+    }
 
 
 def public_publish_blocked(db: Database, config) -> str | None:

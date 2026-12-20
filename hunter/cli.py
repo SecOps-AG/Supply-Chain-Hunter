@@ -431,6 +431,8 @@ def _print_import_report(report) -> None:
             print(f"  warning: {warning}")
     for warning in report.warnings:
         print(f"warning: {warning}")
+    for label in getattr(report, "removed_sources", []):
+        print(f"removed (no longer found): {label}")
     stored = "nothing stored (dry run)" if report.dry_run else f"{len(report.new_names)} names new to the poll set"
     partial = "; partial" if report.partial else ""
     print(f"{report.components} components from {len([f for f in report.files if not f.error])} files; {stored}{partial}")
@@ -457,8 +459,93 @@ def _cmd_watchlist(args, config: Config) -> int:
         if eco is None:
             print(f"unknown ecosystem {args.ecosystem!r}; use one of {', '.join(ECOSYSTEMS)}", file=sys.stderr)
             return 2
+    if command == "scan-host" and args.output:
+        from hunter.inventory.hostscan import scan_host, summary, to_cyclonedx
+
+        scan = scan_host(roots=args.root, asset=args.asset, defaults=not args.no_defaults)
+        Path(args.output).write_text(json.dumps(to_cyclonedx(scan), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(f"{summary(scan)} -> {args.output}")
+        for warning in scan.warnings:
+            print(f"warning: {warning}")
+        return 0
+    if command == "github" and not args.repos and not (args.org or args.user):
+        print("github needs OWNER/REPO names, --org ORG or --user USER", file=sys.stderr)
+        return 2
     db = Database(config.db_path)
     try:
+        if command == "scan-host":
+            from hunter.inventory.hostscan import scan_host
+            from hunter.inventory.sync import store_host_scan
+
+            scan = scan_host(roots=args.root, asset=args.asset, defaults=not args.no_defaults)
+            report = store_host_scan(db, scan, dry_run=args.dry_run)
+            if args.json:
+                json.dump(report.to_dict(), sys.stdout, indent=2, sort_keys=True)
+                sys.stdout.write("\n")
+            else:
+                _print_import_report(report)
+            return 0
+        if command == "github":
+            from hunter.actions.github import GitHubClient
+            from hunter.inventory.github import list_owner_repos, scan_repos
+            from hunter.registry import FeedError
+
+            client = GitHubClient(config.github_token)
+            repos = list(args.repos)
+            if args.org or args.user:
+                try:
+                    repos += list_owner_repos(
+                        client,
+                        org=args.org,
+                        user=args.user,
+                        include_forks=args.include_forks,
+                        include_archived=args.include_archived,
+                    )
+                except ValueError as exc:
+                    print(str(exc), file=sys.stderr)
+                    return 2
+                except FeedError as exc:
+                    print(f"could not list repos: {exc}", file=sys.stderr)
+                    return 1
+            report = scan_repos(
+                db,
+                client,
+                list(dict.fromkeys(repos)),
+                method=args.method,
+                ref=args.ref,
+                dry_run=args.dry_run,
+                max_bytes=config.watchlist_max_file_bytes,
+            )
+            if args.json:
+                json.dump(report.to_dict(), sys.stdout, indent=2, sort_keys=True)
+                sys.stdout.write("\n")
+            else:
+                if not client.has_token:
+                    print("note: HUNTER_GITHUB_TOKEN is not set; only public repos, 60 requests an hour")
+                _print_import_report(report)
+            return 1 if report.partial else 0
+        if command == "where":
+            from hunter.inventory.scope import where_used
+
+            name = normalize(eco, args.name)
+            if name is None:
+                print(f"{args.name!r} is not a valid {eco} name", file=sys.stderr)
+                return 2
+            found = where_used(db, eco, name, args.version or "")
+            if args.json:
+                json.dump(found, sys.stdout, indent=2, sort_keys=True)
+                sys.stdout.write("\n")
+                return 0 if found["listed"] else 1
+            if not found["listed"]:
+                print(f"{eco} {name}: not on your watchlist")
+                return 1
+            asked = f"; {args.version} listed exactly: {'yes' if found['exact_match'] else 'no'}" if args.version else ""
+            print(f"{eco} {name}: listed by {len(found['assets'])} assets{asked}")
+            for asset in found["assets"]:
+                for item in asset["sources"]:
+                    direct = {1: "direct", 0: "indirect"}.get(item["direct"], "-")
+                    print(f"{asset['asset']}\t{item['version'] or '-'}\t{direct}\t{item['source']}")
+            return 0
         if command == "import":
             report = import_paths(
                 db,
@@ -693,6 +780,36 @@ def build_parser() -> argparse.ArgumentParser:
         func=_cmd_watchlist
     )
     watchlist_sub.add_parser("formats", help="print the formats import understands").set_defaults(func=_cmd_watchlist)
+    wl_host = watchlist_sub.add_parser(
+        "scan-host", help="list the packages installed on this machine and store them as host:ASSET; read-only"
+    )
+    wl_host.add_argument("--asset", default=None, help="name for this machine in alerts (default: the hostname)")
+    wl_host.add_argument("--root", action="append", default=[], metavar="PATH", help="also scan this folder; repeatable")
+    wl_host.add_argument("--no-defaults", action="store_true", help="scan only the --root folders")
+    wl_host.add_argument("--output", default=None, help="write a CycloneDX SBOM here instead of storing")
+    wl_host.add_argument("--dry-run", action="store_true", help="report what would be stored; write nothing")
+    wl_host.add_argument("--json", action="store_true")
+    wl_host.set_defaults(func=_cmd_watchlist)
+    wl_github = watchlist_sub.add_parser(
+        "github", help="read the package files of GitHub repos and store them as github:OWNER/REPO; read-only"
+    )
+    wl_github.add_argument("repos", nargs="*", metavar="OWNER/REPO")
+    owner = wl_github.add_mutually_exclusive_group()
+    owner.add_argument("--org", default=None, help="every repo this organization owns")
+    owner.add_argument("--user", default=None, help="every repo this user owns")
+    wl_github.add_argument("--method", choices=("files", "sbom"), default="files", help="files (default) or GitHub's dependency-graph SBOM")
+    wl_github.add_argument("--ref", default=None, help="branch, tag or commit (default: the default branch)")
+    wl_github.add_argument("--include-forks", action="store_true")
+    wl_github.add_argument("--include-archived", action="store_true")
+    wl_github.add_argument("--dry-run", action="store_true", help="report what would be stored; write nothing")
+    wl_github.add_argument("--json", action="store_true")
+    wl_github.set_defaults(func=_cmd_watchlist)
+    wl_where = watchlist_sub.add_parser("where", help="which machines, repos and files list a package")
+    wl_where.add_argument("ecosystem", help="npm, pypi, github-actions, openvsx, rubygems or crates")
+    wl_where.add_argument("name")
+    wl_where.add_argument("version", nargs="?", default="")
+    wl_where.add_argument("--json", action="store_true")
+    wl_where.set_defaults(func=_cmd_watchlist)
 
     truth = sub.add_parser(
         "ground-truth",

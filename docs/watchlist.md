@@ -34,6 +34,51 @@ Every file is a **source**. A directory's files are labeled by their path inside
 
 Import only parses. Hunter never installs, imports or runs anything it reads, and never asks npm, pip, poetry or yarn to resolve a range. File contents, resolved URLs, integrity hashes and registry hosts are not stored or logged.
 
+### Scanner reports
+
+| Format | Made by | What is kept |
+| --- | --- | --- |
+| `osv-scanner` | `osv-scanner --format json --all-packages` | Every package in an ecosystem Hunter watches. Without `--all-packages` the report lists only vulnerable packages. |
+| `trivy` | `trivy fs --format json --list-all-pkgs` (or `trivy image`) | Language packages, by purl or by result type. Direct when Trivy says so. OS packages are skipped. |
+| `syft-json` | `syft -o json` | Artifact purls. |
+
+GitHub's dependency-graph SBOM export (`{"sbom": {...}}`) is read as `spdx`. Packages from ecosystems Hunter does not watch (Go, Maven, OS packages) are counted as skipped.
+
+## Scanning a machine
+
+```bash
+hunter watchlist scan-host [--asset NAME] [--root PATH ...] [--no-defaults] [--output FILE] [--dry-run] [--json]
+```
+
+Lists the packages installed on the machine it runs on and stores them under `host:NAME` (the hostname unless `--asset` is given). It reads, as text only:
+
+| Ecosystem | What | Default folders |
+| --- | --- | --- |
+| PyPI | `*.dist-info/METADATA` and `*.egg-info/PKG-INFO` (Name and Version) | The running Python's site-packages and user site-packages |
+| npm | `node_modules/.package-lock.json`, else each `package.json` | Global npm folders, including nvm |
+| Open VSX | Each VS Code extension's `package.json` | `~/.vscode`, `~/.vscode-server`, `~/.vscode-oss`, `~/.cursor`, `~/.windsurf` |
+| RubyGems | File names in `specifications/` (gemspecs are never opened) | System, user, rbenv and rvm gem folders |
+| crates.io | `~/.cargo/.crates2.json` and the crate download cache's file names | `~/.cargo` |
+
+`--root` adds folders; Python site folders and `node_modules` are found anywhere under them. `--no-defaults` scans only the roots. Nothing is imported, installed or run, no package manager is called, no symlink found while scanning is followed, and the home folder is written as `~`. The scan stops at 200,000 packages.
+
+Each folder is one source, for example `host:web-01/pypi:~/.venv/lib/python3.12/site-packages`. A rescan replaces that machine's sources and removes folders it no longer finds; a partial scan removes nothing.
+
+For machines that do not run Hunter, copy `hunter/inventory/hostscan.py` (Python 3.8 or later, standard library only) and run `python3 hostscan.py --output web-01.cdx.json`. Then import the files on the Hunter machine: `hunter watchlist import fleet/`. `scan-host --output FILE` writes the same CycloneDX SBOM.
+
+## Scanning GitHub repos
+
+```bash
+hunter watchlist github [OWNER/REPO ...] [--org ORG | --user USER] [--method files|sbom] [--ref REF]
+                        [--include-forks] [--include-archived] [--dry-run] [--json]
+```
+
+`--method files` (the default) lists the repo's file tree and downloads only the files `import` reads from a directory, skipping the same folders. `--method sbom` reads GitHub's dependency-graph export, one request per repo; the dependency graph must be on. `--org` and `--user` skip forks and archived repos unless asked.
+
+Each file is a source, for example `github:acme/api/services/web/package-lock.json`. A rescan of a repo removes files that are gone; a truncated file tree, a failed download or a rate limit removes nothing.
+
+The token is `HUNTER_GITHUB_TOKEN` (read-only Contents access is enough). It is sent only in the request header and never printed or logged. Without it, public repos work at 60 requests an hour.
+
 ## Editing by hand
 
 ```bash
@@ -41,8 +86,11 @@ hunter watchlist add ECOSYSTEM NAME [VERSION]     # source "manual"
 hunter watchlist remove --source LABEL            # drop one source
 hunter watchlist remove ECOSYSTEM NAME            # drop a name from every source
 hunter watchlist list [--ecosystem E] [--json]
+hunter watchlist where ECOSYSTEM NAME [VERSION] [--json]   # which machines, repos and files list it
 hunter watchlist status
 ```
+
+`where` exits 1 when the package is not listed.
 
 A name removed by hand comes back the next time a source that lists it is imported.
 
@@ -84,12 +132,13 @@ An alert for a listed package has a `watch` block:
   "pinned_versions": ["1.2.0"],
   "exact_match": false,
   "sources": ["acme/api/package-lock.json"],
+  "assets": ["acme/api/package-lock.json"],
   "oldest_import_at": "2026-10-26T18:00:00Z",
   "stale": false
 }
 ```
 
-The Slack text adds one line, for example "On your watchlist (direct). Your files pin this exact version." or "On your watchlist. Your files list this package at: 1.2.0 (not this version)." A range in your files means the name is listed, not that the confirmed version is installed.
+The Slack text adds one line, for example "On your watchlist (direct). Your files pin this exact version." or "On your watchlist. Your files list this package at: 1.2.0 (not this version)." A second sentence names the assets that list it, for example "Used by: github:acme/api, host:web-01." An asset is `host:NAME` for a machine scan, `github:OWNER/REPO` for a repo scan, and the source label for anything else. A range in your files means the name is listed, not that the confirmed version is installed.
 
 Version matching is plain text: PyPI `1.0` does not match `1.0.0`. For GitHub Actions, a listed commit sha that starts with the confirmed sha is an exact match, and a listed tag equal to the confirmed tag is a match too (`tag_ref`): your workflow's tag pointed at this commit.
 

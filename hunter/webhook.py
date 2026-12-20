@@ -347,12 +347,15 @@ def watch_line(watch: dict | None) -> str:
     head = "On your watchlist (direct)." if watch.get("direct") else "On your watchlist."
     pinned = [str(item) for item in (watch.get("pinned_versions") or [])]
     if watch.get("tag_ref"):
-        return f"{head} Your files use this tag, which pointed at this commit."
-    if watch.get("exact_match"):
-        return f"{head} Your files pin this exact version."
-    if pinned:
-        return f"{head} Your files list this package at: {', '.join(pinned)} (not this version)."
-    return f"{head} Your files list a range or no version."
+        line = f"{head} Your files use this tag, which pointed at this commit."
+    elif watch.get("exact_match"):
+        line = f"{head} Your files pin this exact version."
+    elif pinned:
+        line = f"{head} Your files list this package at: {', '.join(pinned)} (not this version)."
+    else:
+        line = f"{head} Your files list a range or no version."
+    assets = [str(item) for item in (watch.get("assets") or []) if item]
+    return f"{line} Used by: {', '.join(assets)}." if assets else line
 
 
 def slack_analysis_text(payload: dict) -> str:
