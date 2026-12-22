@@ -18,17 +18,19 @@ Jev is the default and uses its own API. Clef uses the Cloudflare API. Luna (GPT
 | `HUNTER_SCOUT_DAILY_USD_CAP` | off | Daily Scout spend cap, by Pacific day. When reached, Scout stops and releases wait in the queue. It does **not** restart at midnight: change the value and restart Hunter. |
 | `HUNTER_JEV_USD_PER_M_INPUT` | `0.042` | Jev price per million input tokens, used for the spend count. |
 | `HUNTER_FILE_READ_BYTES` | `8388608` (8 MiB) | Most bytes read from one file. Longer files are cut and the release is marked as partly read. |
-| `HUNTER_SCOUT_MODEL` | `jev` | Decision model provider: `jev`, `clef`, or `luna` (`openrouter-decisions` is accepted as another name for `luna`). Clef and Luna are experimental; see [detection.md](detection.md#clef-experimental). Any other OpenRouter model id is rejected here; set the Luna model with `HUNTER_LUNA_MODEL`. |
+| `HUNTER_SCOUT_MODEL` | `jev` | Decision model provider: `jev`, `clef`, `luna`, or `claude` (`openrouter-decisions` is accepted as another name for `luna`; `claude-haiku` and `claude-cli` for `claude`). Clef and Luna are experimental; see [detection.md](detection.md#clef-experimental). Any other OpenRouter model id is rejected here; set the Luna model with `HUNTER_LUNA_MODEL`. |
 | `HUNTER_SCOUT_FALLBACK` | off | Backup decision model: `jev`, `clef`, or `luna` (it needs its own scoring-layer file). When the main decision model cannot answer for a release, the whole release is read again on the backup and gets the `backup_decision_model` signal. A spend-cap stop does not use the backup. If neither model answers, the release waits as `deferred` with the `decision_model_down` signal, and exactly one webhook is sent per outage once it has lasted 10 minutes or failed 5 releases. That webhook has counts only, never package names. The outage is kept in the database, so a restart does not send it again, and it ends when a model answers. |
 
 ## Mid-tier, balanced model (Triage) and Frontier model (Analyst)
 
 The default backend is `cursor`. OpenRouter is optional: set `HUNTER_SMART_BACKEND=openrouter` or `HUNTER_ANALYST_BACKEND=openrouter` to use it for that role. A key named `OpenRouter` does not switch the backend. The decision model does not use these variables. Jev uses its own API. Clef uses the Cloudflare API. Luna uses the shared OpenRouter key below (or `HUNTER_LUNA_API_KEY`).
 
+With `claude-cli`, each review runs `claude -p` with every tool off, in an empty folder. Sign in with `claude setup-token` and set `CLAUDE_CODE_OAUTH_TOKEN`, or sign in to the CLI as the user Hunter runs as. API key variables are removed for that call, so it never bills an API key. When the subscription's usage limit is reached, reviews wait until it resets and are not counted as failed attempts; no other provider is used. `HUNTER_CLAUDE_BIN` sets the path to `claude`.
+
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `HUNTER_SMART_ANALYSIS` | `1` | `0` turns off the mid-tier, balanced model and the Frontier model. No alerts are sent. |
-| `HUNTER_SMART_BACKEND` | `cursor` | How the mid-tier, balanced model is called: `openrouter`, `openai` (any OpenAI-compatible API), `anthropic`, or `cursor` (Cursor Agent CLI). `api_key` is an old name for `openai`. |
+| `HUNTER_SMART_BACKEND` | `cursor` | How the mid-tier, balanced model is called: `openrouter`, `openai` (any OpenAI-compatible API), `anthropic`, `claude-cli` (Claude Code CLI signed in with a Claude subscription), or `cursor` (Cursor Agent CLI). `api_key` is an old name for `openai`. |
 | `HUNTER_SMART_MODEL` | none for HTTP backends, including `openrouter` | Mid-tier, balanced model id. Any OpenRouter id is allowed. The `cursor` backend has its own default. |
 | `HUNTER_SMART_BASE_URL` | `https://openrouter.ai/api/v1`, `https://api.openai.com/v1`, or `https://api.anthropic.com` | API base URL for the HTTP backends. OpenRouter defaults to `https://openrouter.ai/api/v1` and refuses a `/cursor` URL. |
 | `HUNTER_SMART_API_KEY` | | API key for the HTTP backends. Optional for local servers. For `openrouter`, this overrides the shared key below. |
@@ -103,8 +105,19 @@ Publishing stays off until the feed R2 settings are set **and** the variables be
 | --- | --- | --- |
 | `HUNTER_DASH_PUBLISH` | off | `on` enables the debounced R2 publisher thread. |
 | `HUNTER_DASH_PUBLIC_BASE_URL` | | HTTPS origin where browsers read JSON: your Pages host when it also serves `/live/*` from the bucket, or a separate data host such as `https://data.example.com` (then set `public_dashboard/config.js` `dataBase` to match). No path, no userinfo. The static site defaults to same-origin (`dataBase: ""`) when unset in `config.js`. |
+| `HUNTER_DASH_HIDE` | | Comma-separated sections published empty: `detections`, `activity`, `findings`, `stream`, `models`. |
+| `HUNTER_DASH_BENCHMARK` | `publish` | `frozen` never uploads `benchmark.json`, so the published Benchmark tab stays as it is. |
 
 Localhost `/health` adds `dash_last_published_at` and `dash_last_error`.
+
+## Runtime settings
+
+Some settings can change while serve runs, without a restart. See [runtime-settings.md](runtime-settings.md).
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `HUNTER_SCANNING_START` | `on` | `paused` starts serve with registry polls and model calls paused until the `scanning` runtime setting is `on`. Queued alerts still send. |
+| `HUNTER_SUBSCRIPTION_ONLY` | off | `on` holds any stage whose model does not run on a Claude subscription (Scout not a Claude model, Triage or Analyst not `claude-cli`). Held work stays queued and nothing falls back to another provider. |
 
 ## What to watch
 
@@ -306,6 +319,15 @@ These only matter with `HUNTER_SCOUT_MODEL=clef`. Clef uses `hunter/logistic_hea
 | `HUNTER_CLEF_RETRIES` | `5` | Attempts per call. |
 | `HUNTER_CLEF_RELEASE_TOKENS` / `HUNTER_CLEF_RELEASE_USD` | off | Per-release token and dollar caps. A release over either goes to review. Set one when you run hosted Clef. The calibration used 150000 tokens. |
 | `HUNTER_CLEF_USD_PER_M_INPUT` / `HUNTER_CLEF_FLASH_USD_PER_M_INPUT` | `0.24` / `0.09` | Prices for the spend count. |
+
+### Claude (experimental)
+
+These only matter with `HUNTER_SCOUT_MODEL=claude`. Claude asks Jev's questions through the Claude Code CLI (`claude -p`), signed in with a Claude subscription, with every tool off and API key variables removed. Claude states a probability for each answer as JSON. It packs each release the same way as Jev. It uses `hunter/logistic_head_claude.json` when that file exists, and Jev's scoring file otherwise. When the subscription's usage limit is reached, Scout waits until it resets; no other provider is used.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `HUNTER_CLAUDE_SCOUT_MODEL` | `claude-haiku-5-5` | Claude model for Scout. Names with a `fast` part are refused. |
+| `HUNTER_CLAUDE_BIN` | `claude` | Path to the Claude Code CLI. Shared with the `claude-cli` Triage and Analyst backend. |
 
 ### Luna (experimental)
 

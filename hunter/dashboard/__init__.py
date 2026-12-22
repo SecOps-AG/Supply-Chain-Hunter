@@ -210,7 +210,7 @@ def _listed_rows(rows: list[dict], listed: set[tuple[str, str]]) -> list[dict]:
 
 
 def _listed_pairs(db: Database) -> set[tuple[str, str]]:
-    return {(row["ecosystem"], row["name"]) for row in db.user_watch_rows()}
+    return {(row["ecosystem"], row["name"]) for row in db.user_watch_rows(active_only=True)}
 
 
 def watchlist_summary(db: Database, *, mode: str = "all", scope: str = "all", now: datetime | None = None) -> dict:

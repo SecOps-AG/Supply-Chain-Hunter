@@ -1054,6 +1054,10 @@ def _takeover_loop(db: Database, config: Config, transport: HttpGet, stop: threa
     """
     batch = max(1, config.takeover_batch)
     while not stop.is_set():
+        if getattr(config, "scanning", "on") == "paused":
+            if stop.wait(TAKEOVER_IDLE_S):
+                return
+            continue
         if _score_takeover_safely(db, config, transport, stop) >= batch:
             continue
         if stop.wait(TAKEOVER_IDLE_S):
@@ -1089,7 +1093,10 @@ def drain_until_idle(
     for _round in range(1000):
         if stop is not None and stop.is_set():
             return
-        room = cap - classified
+        # Runtime settings can pause scanning (no downloads, no model calls) or hold one stage.
+        # Held work stays queued; queued alerts below still send.
+        paused = getattr(config, "scanning", "on") == "paused"
+        room = 0 if paused or getattr(config, "hold_scout", False) else cap - classified
         n_jobs = 0
         if room > 0 and score_takeover and getattr(config, "takeover_signals", False):
             _score_takeover_safely(db, config, getattr(loader, "transport", http_get), stop)
@@ -1107,7 +1114,7 @@ def drain_until_idle(
             )
             classified += n_jobs
         n_inv = 0
-        if smart_analysis_enabled(config):
+        if not paused and not getattr(config, "hold_triage", False) and smart_analysis_enabled(config):
             n_inv = drain_investigations(
                 db,
                 config=config,
@@ -1117,7 +1124,7 @@ def drain_until_idle(
                 limit=config.investigate_batch,
             )
         n_mag = 0
-        if config.analyst:
+        if not paused and not getattr(config, "hold_analyst", False) and config.analyst:
             n_mag = drain_analyst(
                 db,
                 config=config,
@@ -1673,6 +1680,17 @@ def _feed_loop(stop: threading.Event, interval: float, fn) -> None:
             return
 
 
+def _while_scanning(scanning_on, fn):
+    """``fn`` that does nothing while scanning is paused."""
+
+    def run():
+        if scanning_on():
+            return fn()
+        return None
+
+    return run
+
+
 def _reopen_due_retries(db: Database, config: Config) -> None:
     for retry in db.due_classify_retries(limit=config.classify_batch):
         db.reopen_job(retry["ecosystem"], retry["name"], retry["version"], retry["rank"])
@@ -1752,6 +1770,10 @@ def health_payload(
         "human_review_queue": db.human_review_depth(),
         "last_successful_poll": db.last_poll(),
     }
+    if config is not None:
+        payload["scanning"] = getattr(config, "scanning", "on")
+        payload["subscription_only"] = bool(getattr(config, "subscription_only", False))
+        payload["held_stages"] = dict(getattr(config, "hold_reasons", {}) or {})
     feed_state = db.public_feed_state()
     payload["feed_last_published_at"] = None if feed_state is None else feed_state["published_at"]
     payload["feed_last_error"] = None if feed_state is None else feed_state["last_error"]
@@ -1823,10 +1845,47 @@ def dashboard_access(config: Config, authorization: str | None) -> tuple[bool, s
     return False, "set HUNTER_DASHBOARD_TOKEN to read the dashboard API on a non-local bind"
 
 
-def start_health(config: Config, db: Database, started: float, meter: SpendMeter | None = None) -> ThreadingHTTPServer:
+def dashboard_api(config: Config, db: Database, path: str, params: dict[str, str], health) -> tuple[int, object]:
+    """Status and JSON body for one read-only dashboard API path, for serve or another local server."""
     from hunter import dashboard
     from hunter.dashboard.benchmark import load_benchmarks
     from hunter.rules import rules_enabled
+
+    # Watched mode shows only listed packages unless the page asks for watched=0.
+    params.setdefault("watched", "1" if _watched_only(config) else "0")
+    try:
+        if path == "/api/snapshot":
+            payload = dashboard.snapshot(
+                db,
+                health=health(),
+                models=active_role_models(config),
+                range_name=params.get("range"),
+                rules_enabled=rules_enabled(),
+                watched_only=params["watched"] == "1",
+                watch_mode=config.watch_mode,
+                alert_scope=config.alert_scope,
+            )
+        elif path == "/api/findings":
+            payload = dashboard.findings(db, params)
+        elif path == "/api/watchlist":
+            payload = dashboard.watchlist_summary(db, mode=config.watch_mode, scope=config.alert_scope)
+        elif path == "/api/release":
+            payload = dashboard.release(db, params.get("ecosystem", ""), params.get("name", ""), params.get("version", ""))
+            if payload is None:
+                return 404, {"error": "release not found"}
+        elif path == "/api/benchmark":
+            payload = load_benchmarks(config.bench_dir)
+            payload["production_scout"] = config.scout_model
+        else:
+            return 404, {"error": "not found"}
+    except Exception:
+        log.exception("dashboard request failed: %s", path)
+        return 500, {"error": "dashboard request failed"}
+    return 200, payload
+
+
+def start_health(config: Config, db: Database, started: float, meter: SpendMeter | None = None) -> ThreadingHTTPServer:
+    from hunter import dashboard
 
     def health() -> dict:
         return health_payload(db, started, config.scout_model_id(), config, meter)
@@ -1868,42 +1927,8 @@ def start_health(config: Config, db: Database, started: float, meter: SpendMeter
             if not allowed:
                 self._json(403, {"error": reason})
                 return
-            # Watched mode shows only listed packages unless the page asks for watched=0.
-            params.setdefault("watched", "1" if _watched_only(config) else "0")
-            try:
-                if path == "/api/snapshot":
-                    payload = dashboard.snapshot(
-                        db,
-                        health=health(),
-                        models=active_role_models(config),
-                        range_name=params.get("range"),
-                        rules_enabled=rules_enabled(),
-                        watched_only=params["watched"] == "1",
-                        watch_mode=config.watch_mode,
-                        alert_scope=config.alert_scope,
-                    )
-                elif path == "/api/findings":
-                    payload = dashboard.findings(db, params)
-                elif path == "/api/watchlist":
-                    payload = dashboard.watchlist_summary(db, mode=config.watch_mode, scope=config.alert_scope)
-                elif path == "/api/release":
-                    payload = dashboard.release(
-                        db, params.get("ecosystem", ""), params.get("name", ""), params.get("version", "")
-                    )
-                    if payload is None:
-                        self._json(404, {"error": "release not found"})
-                        return
-                elif path == "/api/benchmark":
-                    payload = load_benchmarks(config.bench_dir)
-                    payload["production_scout"] = config.scout_model
-                else:
-                    self._json(404, {"error": "not found"})
-                    return
-            except Exception:
-                log.exception("dashboard request failed: %s", path)
-                self._json(500, {"error": "dashboard request failed"})
-                return
-            self._json(200, payload)
+            status, payload = dashboard_api(config, db, path, params, health)
+            self._json(status, payload)
 
         def log_message(self, fmt, *args):
             return
@@ -1939,10 +1964,21 @@ def serve(
     warn_smart_config(config)
     warn_analyst_config(config)
     db = Database(config.db_path)
+    from hunter.runtime_settings import RuntimeSettings
+
+    # Stored runtime settings apply before anything starts, so scanning stored as paused stays paused.
+    runtime = RuntimeSettings(config, db)
+    runtime.refresh()
     meter = None
     if jev is None:
+        require_scoring_layer(config)
         meter = SpendMeter(db, cap_usd=config.scout_daily_usd_cap, prices=config.scout_prices, stop=stop)
+        runtime.meter = meter
     client = jev or make_scout_model(config, meter=meter)
+
+    def scanning_on() -> bool:
+        return config.scanning != "paused"
+
     release_loader = loader or ReleaseLoader(config, transport)
     pypi_feed = feed or PypiSerialFeed(config.pypi_base)
     started = time.monotonic()
@@ -1975,7 +2011,7 @@ def serve(
                     kwargs={
                         "stop": stop,
                         "interval": config.pypi_poll_interval,
-                        "fn": lambda: _poll_pypi_safely(db, config, pypi_feed, transport),
+                        "fn": _while_scanning(scanning_on, lambda: _poll_pypi_safely(db, config, pypi_feed, transport)),
                     },
                     name="hunter-pypi",
                     daemon=True,
@@ -1988,7 +2024,7 @@ def serve(
                     kwargs={
                         "stop": stop,
                         "interval": config.poll_interval,
-                        "fn": lambda: _poll_npm_safely(db, config, transport, stop),
+                        "fn": _while_scanning(scanning_on, lambda: _poll_npm_safely(db, config, transport, stop)),
                     },
                     name="hunter-npm",
                     daemon=True,
@@ -2004,7 +2040,7 @@ def serve(
                     kwargs={
                         "stop": stop,
                         "interval": 3600.0,
-                        "fn": lambda: _refresh_actions_watchlist_safely(db, config, transport, actions_client),
+                        "fn": _while_scanning(scanning_on, lambda: _refresh_actions_watchlist_safely(db, config, transport, actions_client)),
                     },
                     name="hunter-actions-watchlist",
                     daemon=True,
@@ -2016,7 +2052,7 @@ def serve(
                     kwargs={
                         "stop": stop,
                         "interval": config.actions_poll_interval,
-                        "fn": lambda: _poll_actions_safely(db, config, actions_client, stop),
+                        "fn": _while_scanning(scanning_on, lambda: _poll_actions_safely(db, config, actions_client, stop)),
                     },
                     name="hunter-actions",
                     daemon=True,
@@ -2029,7 +2065,7 @@ def serve(
                     kwargs={
                         "stop": stop,
                         "interval": config.ground_truth_interval,
-                        "fn": lambda: _ground_truth_safely(db, config, transport, stop),
+                        "fn": _while_scanning(scanning_on, lambda: _ground_truth_safely(db, config, transport, stop)),
                     },
                     name="hunter-ground-truth",
                     daemon=True,
@@ -2044,7 +2080,7 @@ def serve(
                     kwargs={
                         "stop": stop,
                         "interval": config.mcp_poll_interval,
-                        "fn": lambda: _poll_mcp_registry_safely(db, config, transport, stop),
+                        "fn": _while_scanning(scanning_on, lambda: _poll_mcp_registry_safely(db, config, transport, stop)),
                     },
                     name="hunter-mcp-registry",
                     daemon=True,
@@ -2057,7 +2093,7 @@ def serve(
                     kwargs={
                         "stop": stop,
                         "interval": config.openvsx_poll_interval,
-                        "fn": lambda: _poll_openvsx_safely(db, config, transport, stop),
+                        "fn": _while_scanning(scanning_on, lambda: _poll_openvsx_safely(db, config, transport, stop)),
                     },
                     name="hunter-openvsx",
                     daemon=True,
@@ -2070,7 +2106,7 @@ def serve(
                     kwargs={
                         "stop": stop,
                         "interval": config.rubygems_poll_interval,
-                        "fn": lambda: _poll_rubygems_safely(db, config, transport, stop),
+                        "fn": _while_scanning(scanning_on, lambda: _poll_rubygems_safely(db, config, transport, stop)),
                     },
                     name="hunter-rubygems",
                     daemon=True,
@@ -2083,7 +2119,7 @@ def serve(
                     kwargs={
                         "stop": stop,
                         "interval": config.crates_poll_interval,
-                        "fn": lambda: _poll_crates_safely(db, config, transport, stop),
+                        "fn": _while_scanning(scanning_on, lambda: _poll_crates_safely(db, config, transport, stop)),
                     },
                     name="hunter-crates",
                     daemon=True,
@@ -2112,7 +2148,16 @@ def serve(
             if id(thread) not in started:
                 thread.start()
         while not stop.is_set():
-            _reopen_due_retries(db, config)
+            if runtime.refresh() and jev is None:
+                try:
+                    require_scoring_layer(config)
+                    client = make_scout_model(config, meter=meter)
+                    log.info("runtime settings: Scout switched to %s", config.scout_model_id())
+                except Exception as exc:
+                    log.warning("runtime settings: Scout switch to %s failed, keeping the old client: %s", config.scout_model, exc)
+            runtime.heartbeat()
+            if scanning_on():
+                _reopen_due_retries(db, config)
             drain_until_idle(db, config, jev=client, loader=release_loader, stop=stop, score_takeover=False)
             if stop.wait(1.0):
                 break

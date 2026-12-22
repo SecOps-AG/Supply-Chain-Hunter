@@ -749,6 +749,27 @@ def build_parser() -> argparse.ArgumentParser:
         func=_cmd_actions
     )
 
+    settings = sub.add_parser(
+        "settings",
+        help="runtime settings that serve applies while it runs (see docs/runtime-settings.md)",
+    )
+    settings_sub = settings.add_subparsers(dest="settings_command", required=True)
+    settings_sub.add_parser("show", help="print every setting, its value, and where the value comes from").set_defaults(
+        func=_cmd_settings
+    )
+    st_set = settings_sub.add_parser("set", help="store a value; JSON for lists and maps, plain text otherwise")
+    st_set.add_argument("key")
+    st_set.add_argument("value")
+    st_set.add_argument("--note", default="", help="kept with the change in the settings log")
+    st_set.set_defaults(func=_cmd_settings)
+    st_reset = settings_sub.add_parser("reset", help="clear a stored value so the environment's value applies again")
+    st_reset.add_argument("key")
+    st_reset.set_defaults(func=_cmd_settings)
+    st_log = settings_sub.add_parser("log", help="print recent changes, newest first")
+    st_log.add_argument("--limit", type=int, default=20)
+    st_log.set_defaults(func=_cmd_settings)
+    settings_sub.add_parser("status", help="print what serve last applied, and when").set_defaults(func=_cmd_settings)
+
     watchlist = sub.add_parser(
         "watchlist",
         help="your watchlist: import lockfiles, SBOMs, manifests and workflows; add, remove, list, status",
@@ -836,6 +857,63 @@ def build_parser() -> argparse.ArgumentParser:
     )
     models.set_defaults(func=_cmd_models)
     return parser
+
+
+def _parse_setting_value(raw: str):
+    text = raw.strip()
+    if text.lower() in ("true", "on", "yes"):
+        return True
+    if text.lower() in ("false", "off", "no"):
+        return False
+    try:
+        return json.loads(text)
+    except ValueError:
+        return text
+
+
+def _cmd_settings(args, config: Config) -> int:
+    from hunter import runtime_settings as rs
+
+    db = Database(config.db_path)
+    try:
+        if args.settings_command == "show":
+            values, sources, ignored = rs.effective(config, db.runtime_settings())
+            for key in rs.SETTINGS:
+                print(f"{key}\t{json.dumps(values[key])}\t{sources.get(key, 'env')}")
+            for key, why in ignored.items():
+                print(f"ignored stored value for {key}: {why}", file=sys.stderr)
+            return 0
+        if args.settings_command == "set":
+            try:
+                value = rs.validate(args.key, _parse_setting_value(args.value))
+            except rs.SettingError as exc:
+                print(exc, file=sys.stderr)
+                return 2
+            db.write_runtime_settings({args.key: value}, actor="cli", note=args.note)
+            sources = [str(row["source"]) for row in db.user_watch_sources()]
+            values, _sources, _ignored = rs.effective(config, db.runtime_settings())
+            db.set_user_watch_off(rs.source_off_set(values, sources))
+            print(f"{args.key} = {json.dumps(value)}")
+            return 0
+        if args.settings_command == "reset":
+            if args.key not in rs.SETTINGS:
+                print(f"{args.key} is not a runtime setting", file=sys.stderr)
+                return 2
+            db.write_runtime_settings({args.key: None}, actor="cli")
+            sources = [str(row["source"]) for row in db.user_watch_sources()]
+            values, _sources, _ignored = rs.effective(config, db.runtime_settings())
+            db.set_user_watch_off(rs.source_off_set(values, sources))
+            print(f"{args.key} uses the environment's value again")
+            return 0
+        if args.settings_command == "log":
+            for row in db.runtime_settings_log(args.limit):
+                print(f"{row['at']}\t{row['key']}\t{row['old_json']} -> {row['new_json']}\t{row['actor']}\t{row['note']}")
+            return 0
+        beat = db.serve_heartbeat()
+        print(json.dumps(beat, indent=2, sort_keys=True) if beat else "serve has not written a heartbeat")
+        return 0
+    finally:
+        db.close()
 
 
 def main(argv: list[str] | None = None) -> int:

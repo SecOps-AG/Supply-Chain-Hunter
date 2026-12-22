@@ -2,8 +2,10 @@
 
 The decision model (Scout) is not configured here. It stays on Jev or Clef.
 
-Four backends send the same prompt:
+Five backends send the same prompt:
 
+- ``claude-cli``: the Claude Code CLI (``claude -p``) signed in with a Claude
+  subscription, with every tool off. See ``hunter/claude_cli.py``.
 - ``cursor``: the Cursor Agent CLI (``agent``) in a temporary workspace. The full
   filtered diff is a file in that workspace. This path never passes ``fast=true``.
 - ``openai``: any server that speaks the OpenAI Chat Completions API
@@ -33,9 +35,11 @@ CURSOR_BACKEND = "cursor"
 OPENAI_BACKEND = "openai"
 ANTHROPIC_BACKEND = "anthropic"
 OPENROUTER_BACKEND = "openrouter"
+# Claude Code CLI signed in with a Claude subscription (hunter/claude_cli.py).
+CLAUDE_CLI_BACKEND = "claude-cli"
 OPENROUTER_API_BASE = "https://openrouter.ai/api/v1"
 HTTP_BACKENDS = (OPENAI_BACKEND, ANTHROPIC_BACKEND, OPENROUTER_BACKEND)
-BACKENDS = (CURSOR_BACKEND, *HTTP_BACKENDS)
+BACKENDS = (CURSOR_BACKEND, CLAUDE_CLI_BACKEND, *HTTP_BACKENDS)
 # Older names for the OpenAI-compatible path.
 BACKEND_ALIASES = {"api_key": OPENAI_BACKEND, "openai-compatible": OPENAI_BACKEND, "openai_compatible": OPENAI_BACKEND}
 DEFAULT_BASE_URLS = {

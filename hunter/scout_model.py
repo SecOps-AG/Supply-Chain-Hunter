@@ -1,8 +1,9 @@
 """Decision model (Scout) setting and the answer shape every Scout model returns.
 
-Scout runs on Jev, Clef, or Luna (GPT-6 Luna Decisions through OpenRouter's
-decisions endpoint, experimental). Those models return per-question
-probabilities for a fitted scoring file. An OpenRouter chat model is not a
+Scout runs on Jev, Clef, Luna (GPT-6 Luna Decisions through OpenRouter's
+decisions endpoint, experimental), or Claude through the Claude Code CLI on a
+Claude subscription (``hunter/claude_scout.py``). Those models return
+per-question probabilities for a fitted scoring file. An OpenRouter chat model is not a
 Scout backend.
 """
 
@@ -12,9 +13,9 @@ import copy
 import os
 from dataclasses import dataclass, field
 
-SCOUT_MODELS = ("jev", "clef", "luna")
+SCOUT_MODELS = ("jev", "clef", "luna", "claude")
 # Accepted spellings for the Luna decision model.
-SCOUT_MODEL_ALIASES = {"openrouter-decisions": "luna"}
+SCOUT_MODEL_ALIASES = {"openrouter-decisions": "luna", "claude-haiku": "claude", "claude-cli": "claude"}
 DEFAULT_SCOUT_MODEL = "jev"
 
 
@@ -161,12 +162,17 @@ def make_scout_model(config, *, meter=None, with_backup: bool = True):
         from hunter.luna import LunaClient
 
         client = LunaClient(model=getattr(config, "luna_model", None))
+    elif name == "claude":
+        from hunter.claude_scout import ClaudeScoutClient
+
+        client = ClaudeScoutClient(model=getattr(config, "claude_scout_model", None))
     else:
         raise ValueError(f"no client for Scout model {name}")
     client.meter = meter
     client.backup = None
     client.overflow_routes = overflow_routes_for(name, config, meter) if with_backup else {}
-    backup_name = scout_backup_from_env(name) if with_backup else ""
+    configured = getattr(config, "scout_fallback", None)
+    backup_name = scout_backup_from_env(name, configured) if with_backup else ""
     if backup_name:
         backup_config = copy.copy(config)
         backup_config.scout_model = backup_name
@@ -212,6 +218,10 @@ def head_name_for(config) -> str:
         from hunter.luna import luna_head_name
 
         return luna_head_name()
+    if name == "claude":
+        from hunter.claude_scout import claude_head_name
+
+        return claude_head_name()
     return name
 
 
