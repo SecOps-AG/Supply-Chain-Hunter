@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 from hunter import JEV_MODEL_ID
 from hunter.clef import DEFAULT_CLEF_MODEL, resolve_clef_model
 from hunter.luna import DEFAULT_LUNA_MODEL, resolve_luna_model
+from hunter.claude_scout import DEFAULT_CLAUDE_SCOUT_MODEL, resolve_claude_scout_model
 from hunter.jev import resolve_jev_base_url, resolve_jev_model
 from hunter.llm import (
     CURSOR_BACKEND,
@@ -237,6 +238,23 @@ def _choice(name: str, allowed: tuple[str, ...], default: str) -> str:
 
 WATCH_MODES = ("all", "watched")
 ALERT_SCOPES = ("all", "watched")
+SCANNING_STATES = ("on", "paused")
+DASH_BENCHMARK_MODES = ("publish", "frozen")
+
+
+# Sections of the public live.json that HUNTER_DASH_HIDE or a runtime setting can leave empty.
+PUBLIC_SECTIONS = ("detections", "activity", "findings", "stream", "models")
+
+
+def _public_hidden_from_env() -> tuple[str, ...]:
+    found: list[str] = []
+    for part in os.environ.get("HUNTER_DASH_HIDE", "").replace(",", " ").split():
+        name = part.strip().lower()
+        if name not in PUBLIC_SECTIONS:
+            raise ValueError(f"HUNTER_DASH_HIDE: {name[:40]!r} is not one of {', '.join(PUBLIC_SECTIONS)}")
+        if name not in found:
+            found.append(name)
+    return tuple(found)
 
 
 def _unit_interval(name: str, default: float) -> float:
@@ -282,6 +300,7 @@ class Config:
     scout_model: str = DEFAULT_SCOUT_MODEL
     clef_model: str = DEFAULT_CLEF_MODEL
     luna_model: str = DEFAULT_LUNA_MODEL
+    claude_scout_model: str = DEFAULT_CLAUDE_SCOUT_MODEL
     scout_daily_usd_cap: float | None = None
     scout_prices: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_USD_PER_M_INPUT))
     jev_model: str = JEV_MODEL_ID
@@ -349,6 +368,22 @@ class Config:
     # and an optional bearer token for /api/* (HUNTER_DASHBOARD_TOKEN).
     bench_dir: str = ""
     dashboard_token: str = field(default="", repr=False)
+    # Runtime settings (hunter/runtime_settings.py). HUNTER_SCANNING_START=paused starts serve with
+    # registry polls and model calls paused until the `scanning` setting is set on.
+    # HUNTER_SUBSCRIPTION_ONLY holds any stage whose model is not on a Claude subscription.
+    scanning: str = "on"
+    subscription_only: bool = False
+    # None means HUNTER_SCOUT_FALLBACK decides; "" means no backup decision model.
+    scout_fallback: str | None = None
+    # Stages held this cycle and why (set from runtime settings; never from the environment).
+    hold_scout: bool = False
+    hold_triage: bool = False
+    hold_analyst: bool = False
+    hold_reasons: dict[str, str] = field(default_factory=dict)
+    # Public dashboard sections left empty when publishing (HUNTER_DASH_HIDE) and whether
+    # benchmark.json is republished from HUNTER_BENCH_DIR (HUNTER_DASH_BENCHMARK=frozen keeps it).
+    public_hidden: tuple[str, ...] = ()
+    dash_benchmark: str = "publish"
     # GitHub Actions monitoring (HUNTER_ACTIONS). Off by default. A token is optional:
     # without one, tags are read over git smart HTTP and the package-repo source is skipped.
     actions: bool = False
@@ -453,6 +488,8 @@ class Config:
             return self.clef_model
         if self.scout_model == "luna":
             return self.luna_model
+        if self.scout_model == "claude":
+            return self.claude_scout_model
         return self.jev_model
 
     @classmethod
@@ -508,6 +545,7 @@ class Config:
             scout_model=scout_model_from_env(),
             clef_model=resolve_clef_model(),
             luna_model=resolve_luna_model(),
+            claude_scout_model=resolve_claude_scout_model(),
             scout_daily_usd_cap=cap_from_env(),
             scout_prices=prices_from_env(),
             jev_model=resolve_jev_model(),
@@ -573,6 +611,10 @@ class Config:
             dash_public_base_url=normalize_feed_base_url(os.environ.get("HUNTER_DASH_PUBLIC_BASE_URL")),
             bench_dir=os.environ.get("HUNTER_BENCH_DIR", "").strip(),
             dashboard_token=os.environ.get("HUNTER_DASHBOARD_TOKEN", "").strip(),
+            scanning=_choice("HUNTER_SCANNING_START", SCANNING_STATES, "on"),
+            subscription_only=_flag("HUNTER_SUBSCRIPTION_ONLY"),
+            public_hidden=_public_hidden_from_env(),
+            dash_benchmark=_choice("HUNTER_DASH_BENCHMARK", DASH_BENCHMARK_MODES, "publish"),
             actions=_flag("HUNTER_ACTIONS"),
             github_token=os.environ.get("HUNTER_GITHUB_TOKEN", "").strip(),
             actions_top_n=max(0, int(os.environ.get("HUNTER_ACTIONS_TOP_N", "3000"))),

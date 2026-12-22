@@ -69,8 +69,39 @@ USER_WATCH_ECOSYSTEMS = ("npm", "pypi", "github-actions", "openvsx", "rubygems",
 # Keeps only `releases` rows whose name is on the user watchlist.
 _USER_WATCH_FILTER = (
     "AND EXISTS (SELECT 1 FROM user_watch w WHERE w.ecosystem = releases.ecosystem AND w.name = "
-    "CASE WHEN releases.ecosystem IN ('rubygems', 'crates') THEN lower(releases.name) ELSE releases.name END)"
+    "CASE WHEN releases.ecosystem IN ('rubygems', 'crates') THEN lower(releases.name) ELSE releases.name END "
+    "AND w.source NOT IN (SELECT source FROM user_watch_off))"
 )
+
+# Runtime settings tables (hunter/runtime_settings.py). Created idempotently, not as a numbered
+# MIGRATIONS step, so they can merge in any order with branches that add migrations.
+RUNTIME_SCHEMA = """
+CREATE TABLE IF NOT EXISTS runtime_settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS runtime_settings_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    key TEXT NOT NULL,
+    old_json TEXT,
+    new_json TEXT,
+    note TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS serve_heartbeat (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    at TEXT NOT NULL,
+    pid INTEGER,
+    state_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS user_watch_off (
+    source TEXT PRIMARY KEY,
+    off_at TEXT NOT NULL
+);
+"""
 
 
 class Database:
@@ -379,6 +410,7 @@ class Database:
         if "retry_at" not in columns:
             self._conn.execute("ALTER TABLE takeover_signals ADD COLUMN retry_at TEXT")
         self._migrate_public_dash_dirty()
+        self._conn.executescript(RUNTIME_SCHEMA)
         self._conn.commit()
         version = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
         for step, script in enumerate(MIGRATIONS[version:], start=version + 1):
@@ -1555,6 +1587,15 @@ class Database:
             self._conn.commit()
         return True
 
+    def refund_budget(self, role: str) -> None:
+        """Give back one call counted by ``try_spend_budget`` when the call never ran."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE model_budget SET used = MAX(used - 1, 0) WHERE role = ?",
+                (role,),
+            )
+            self._conn.commit()
+
     def budget_used(self, role: str) -> int:
         with self._lock:
             row = self._conn.execute(
@@ -2673,9 +2714,11 @@ class Database:
         return int(removed)
 
     def user_watch_names(self, ecosystem: str) -> set[str]:
+        """Listed names that polls and alerts use. Rows of switched-off sources are left out."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT DISTINCT name FROM user_watch WHERE ecosystem = ?",
+                "SELECT DISTINCT name FROM user_watch WHERE ecosystem = ? "
+                "AND source NOT IN (SELECT source FROM user_watch_off)",
                 (ecosystem,),
             ).fetchall()
         return {str(row["name"]) for row in rows}
@@ -2695,19 +2738,21 @@ class Database:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def user_watch_rows(self, ecosystem: str | None = None) -> list[dict]:
+    def user_watch_rows(self, ecosystem: str | None = None, *, active_only: bool = False) -> list[dict]:
+        active = " AND source NOT IN (SELECT source FROM user_watch_off)" if active_only else ""
         with self._lock:
             if ecosystem:
                 rows = self._conn.execute(
-                    """
+                    f"""
                     SELECT ecosystem, name, version, direct, source FROM user_watch
-                    WHERE ecosystem = ? ORDER BY ecosystem, name, version, source
+                    WHERE ecosystem = ?{active} ORDER BY ecosystem, name, version, source
                     """,
                     (ecosystem,),
                 ).fetchall()
             else:
                 rows = self._conn.execute(
-                    "SELECT ecosystem, name, version, direct, source FROM user_watch ORDER BY ecosystem, name, version, source"
+                    f"SELECT ecosystem, name, version, direct, source FROM user_watch WHERE 1 = 1{active} "
+                    "ORDER BY ecosystem, name, version, source"
                 ).fetchall()
         return [dict(row) for row in rows]
 
@@ -2735,6 +2780,160 @@ class Database:
         with self._lock:
             row = self._conn.execute("SELECT MIN(imported_at) AS oldest FROM user_watch_sources").fetchone()
         return None if row is None or row["oldest"] is None else str(row["oldest"])
+
+    def user_watch_source_counts(self) -> dict[str, dict[str, int]]:
+        """Distinct names per ecosystem for each source, active or not."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT source, ecosystem, COUNT(DISTINCT name) AS n FROM user_watch GROUP BY source, ecosystem"
+            ).fetchall()
+        found: dict[str, dict[str, int]] = {}
+        for row in rows:
+            found.setdefault(str(row["source"]), {})[str(row["ecosystem"])] = int(row["n"])
+        return found
+
+    def user_watch_active_counts(self) -> dict:
+        """Distinct names per ecosystem across sources that are switched on, and the total."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT ecosystem, COUNT(DISTINCT name) AS n FROM user_watch "
+                "WHERE source NOT IN (SELECT source FROM user_watch_off) GROUP BY ecosystem"
+            ).fetchall()
+        found = {str(row["ecosystem"]): int(row["n"]) for row in rows}
+        counts = {eco: found.get(eco, 0) for eco in USER_WATCH_ECOSYSTEMS}
+        counts["total"] = sum(counts.values())
+        return counts
+
+    def user_watch_off_sources(self) -> list[str]:
+        with self._lock:
+            rows = self._conn.execute("SELECT source FROM user_watch_off ORDER BY source").fetchall()
+        return [str(row["source"]) for row in rows]
+
+    def set_user_watch_off(self, sources: list[str] | set[str], *, when: datetime | None = None) -> None:
+        """Replace the set of switched-off sources. Their rows stay; polls and alerts skip them."""
+        moment = iso(when or utcnow())
+        wanted = sorted({str(source) for source in sources if str(source)})
+        with self._lock:
+            try:
+                existing = {str(row["source"]) for row in self._conn.execute("SELECT source FROM user_watch_off")}
+                for source in existing - set(wanted):
+                    self._conn.execute("DELETE FROM user_watch_off WHERE source = ?", (source,))
+                for source in wanted:
+                    self._conn.execute(
+                        "INSERT INTO user_watch_off (source, off_at) VALUES (?, ?) ON CONFLICT(source) DO NOTHING",
+                        (source, moment),
+                    )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    # --- Runtime settings ----------------------------------------------------
+
+    def runtime_settings(self) -> dict[str, object]:
+        """Every stored runtime setting override, decoded. A row that does not decode is skipped."""
+        with self._lock:
+            rows = self._conn.execute("SELECT key, value_json FROM runtime_settings ORDER BY key").fetchall()
+        found: dict[str, object] = {}
+        for row in rows:
+            try:
+                found[str(row["key"])] = json.loads(row["value_json"])
+            except ValueError:
+                continue
+        return found
+
+    def runtime_setting_rows(self) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT key, value_json, updated_at, updated_by FROM runtime_settings ORDER BY key"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def write_runtime_settings(
+        self,
+        changes: dict[str, object],
+        *,
+        actor: str = "",
+        note: str = "",
+        when: datetime | None = None,
+    ) -> list[int]:
+        """Store or clear overrides in one transaction, with one log row each.
+
+        A value of ``None`` clears the override, so the config file's value applies again.
+        Returns the log row ids.
+        """
+        moment = iso(when or utcnow())
+        ids: list[int] = []
+        with self._lock:
+            try:
+                for key, value in changes.items():
+                    row = self._conn.execute(
+                        "SELECT value_json FROM runtime_settings WHERE key = ?", (key,)
+                    ).fetchone()
+                    old = None if row is None else row["value_json"]
+                    new = None if value is None else json.dumps(value, sort_keys=True)
+                    if old == new:
+                        continue
+                    if new is None:
+                        self._conn.execute("DELETE FROM runtime_settings WHERE key = ?", (key,))
+                    else:
+                        self._conn.execute(
+                            """
+                            INSERT INTO runtime_settings (key, value_json, updated_at, updated_by) VALUES (?, ?, ?, ?)
+                            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json,
+                                updated_at = excluded.updated_at, updated_by = excluded.updated_by
+                            """,
+                            (key, new, moment, actor[:40]),
+                        )
+                    cursor = self._conn.execute(
+                        "INSERT INTO runtime_settings_log (at, actor, key, old_json, new_json, note) VALUES (?, ?, ?, ?, ?, ?)",
+                        (moment, actor[:40], key, old, new, note[:200]),
+                    )
+                    ids.append(int(cursor.lastrowid))
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+        return ids
+
+    def runtime_settings_log(self, limit: int = 100) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, at, actor, key, old_json, new_json, note FROM runtime_settings_log ORDER BY id DESC LIMIT ?",
+                (max(1, min(int(limit), 1000)),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def runtime_settings_log_row(self, log_id: int) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, at, actor, key, old_json, new_json, note FROM runtime_settings_log WHERE id = ?",
+                (int(log_id),),
+            ).fetchone()
+        return None if row is None else dict(row)
+
+    def write_serve_heartbeat(self, state: dict, *, pid: int | None = None, when: datetime | None = None) -> None:
+        moment = iso(when or utcnow())
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO serve_heartbeat (id, at, pid, state_json) VALUES (1, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET at = excluded.at, pid = excluded.pid, state_json = excluded.state_json
+                """,
+                (moment, pid, json.dumps(state, sort_keys=True, default=str)),
+            )
+            self._conn.commit()
+
+    def serve_heartbeat(self) -> dict | None:
+        with self._lock:
+            row = self._conn.execute("SELECT at, pid, state_json FROM serve_heartbeat WHERE id = 1").fetchone()
+        if row is None:
+            return None
+        try:
+            state = json.loads(row["state_json"])
+        except ValueError:
+            state = {}
+        return {"at": row["at"], "pid": row["pid"], "state": state if isinstance(state, dict) else {}}
 
     def has_user_watch(self) -> bool:
         with self._lock:

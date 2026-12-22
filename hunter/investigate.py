@@ -22,7 +22,9 @@ from hunter.config import (
 from hunter.db import Database, utcnow
 from hunter.inventory.scope import alert_in_scope, watch_context
 from hunter.lessons import lesson_section, record_overturn, sop_text
+from hunter.claude_cli import SubscriptionLimit, call_claude_cli, held_until
 from hunter.llm import (
+    CLAUDE_CLI_BACKEND,
     CURSOR_BACKEND,
     OPENROUTER_BACKEND,
     ModelEndpoint,
@@ -537,6 +539,20 @@ def analyst_endpoint(config: Config, *, timeout: float | None = None) -> ModelEn
     )
 
 
+def _subscription_held(backend: str, override) -> bool:
+    """True while a Claude subscription limit holds and this stage would call ``claude``."""
+    if override or backend != CLAUDE_CLI_BACKEND:
+        return False
+    return held_until() is not None
+
+
+def _log_limit(exc: SubscriptionLimit) -> None:
+    _warn_once(
+        f"claude-limit-{exc.until.isoformat()}",
+        f"Claude subscription usage limit reached; reviews wait until {exc.until.isoformat()} (no other provider is used)",
+    )
+
+
 def run_model(prompt: str, endpoint: ModelEndpoint, *, evidence: dict | None = None) -> str:
     """Send a mid-tier (Triage) or Frontier (Analyst) prompt to the configured backend.
 
@@ -547,6 +563,13 @@ def run_model(prompt: str, endpoint: ModelEndpoint, *, evidence: dict | None = N
     if endpoint.backend == CURSOR_BACKEND:
         return run_cursor_with_diff(prompt, model=endpoint.model, timeout=endpoint.timeout, evidence=evidence)
     full = str((evidence or {}).get("full_diff") or "")
+    if endpoint.backend == CLAUDE_CLI_BACKEND:
+        text, cut = prompt_with_diff(prompt, full, file_name=DIFF_WORKSPACE_FILE, max_chars=endpoint.max_prompt_chars)
+        if cut and evidence is not None:
+            signals = evidence.setdefault("signals", [])
+            if isinstance(signals, list) and "triage_diff_cut" not in signals:
+                signals.append("triage_diff_cut")
+        return call_claude_cli(text, model=endpoint.model, timeout=endpoint.timeout)
     text, cut = prompt_with_diff(
         prompt,
         full,
@@ -779,6 +802,8 @@ def drain_investigations(
                     poster=poster,
                     timeout=cfg.investigate_timeout,
                 )
+            if _subscription_held(triage_endpoint(cfg).backend, cfg.investigate_command or runner):
+                break
             if not db.try_spend_budget("triage", cfg.triage_budget, when=moment):
                 _warn_once("triage-budget", "triage budget exhausted; holding remaining releases")
                 break
@@ -825,6 +850,11 @@ def drain_investigations(
                     watch=_watch_context(db, evidence),
                 ):
                     raise RuntimeError("analysis outbox already contains this release")
+        except SubscriptionLimit as exc:
+            # Not a failure: the release waits, with its attempts unchanged, until the limit resets.
+            db.refund_budget("triage")
+            _log_limit(exc)
+            break
         except Exception as exc:
             attempts = int(row["attempts"]) + 1
             if attempts >= max(1, int(cfg.ai_max_attempts)):
@@ -891,6 +921,8 @@ def drain_analyst(
             evidence = json.loads(row["body"])
             if not isinstance(evidence, dict):
                 raise RuntimeError("analyst body is not an object")
+            if _subscription_held(analyst_endpoint(cfg).backend, cfg.analyst_command or runner):
+                break
             if not db.try_spend_budget("analyst", cfg.analyst_budget, when=moment):
                 _warn_once("analyst-budget", "analyst budget exhausted; holding remaining releases")
                 break
@@ -936,6 +968,10 @@ def drain_analyst(
                     watch=_watch_context(db, evidence),
                 ):
                     raise RuntimeError("analysis outbox already contains this release")
+        except SubscriptionLimit as exc:
+            db.refund_budget("analyst")
+            _log_limit(exc)
+            break
         except Exception as exc:
             attempts = int(row["attempts"]) + 1
             if attempts >= max(1, int(cfg.ai_max_attempts)):

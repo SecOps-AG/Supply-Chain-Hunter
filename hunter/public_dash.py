@@ -492,12 +492,16 @@ def build_live_document(
         for event in snap.get("activity") or []:
             if isinstance(event, dict) and isinstance(event.get("item"), dict):
                 event["public_stage_note"] = public_stage_note(event["item"])
+    stream = build_live_stream(db, config, now=now)
+    hidden = set(getattr(config, "public_hidden", ()) or ())
+    if hidden:
+        findings_catalog, stream = hide_public_sections(snapshots, findings_catalog, stream, hidden)
     return sanitize_public(
         {
             "published_at": iso(now),
             "snapshots": snapshots,
             "findings": findings_catalog,
-            "stream": build_live_stream(db, config, now=now),
+            "stream": stream,
             "disclaimers": {
                 "scout_triage": "under review, not a verdict",
                 "analyst": "AI verdict (may be wrong)",
@@ -505,6 +509,38 @@ def build_live_document(
         },
         config,
     )
+
+
+def hide_public_sections(snapshots: dict, findings_catalog: dict, stream: dict, hidden: set[str]) -> tuple[dict, dict]:
+    """Empty the hidden sections. Keys stay, so the public page still loads.
+
+    ``detections``, ``activity`` and ``models`` are per-range snapshot keys; ``findings`` is the
+    release catalog (and so the per-release objects); ``stream`` is the live event list.
+    """
+    for snap in snapshots.values():
+        if not isinstance(snap, dict):
+            continue
+        if "detections" in hidden and "detections" in snap:
+            snap["detections"] = []
+        if "activity" in hidden and "activity" in snap:
+            snap["activity"] = []
+        if "models" in hidden and "models" in snap:
+            snap["models"] = {}
+    if "findings" in hidden:
+        findings_catalog = {
+            range_name: {
+                scope: {**block, "rows": [], "total": 0, "facets": {"signals": [], "rules": []}}
+                if isinstance(block, dict)
+                else block
+                for scope, block in scopes.items()
+            }
+            if isinstance(scopes, dict)
+            else scopes
+            for range_name, scopes in findings_catalog.items()
+        }
+    if "stream" in hidden:
+        stream = {**stream, "events": [], "truncated": False}
+    return findings_catalog, stream
 
 
 def build_benchmark_document(config: Config) -> dict:
@@ -595,11 +631,15 @@ def publish_public_dash(
     try:
         live_document = build_live_document(db, config, started=started, meter=meter, now=now)
         live_digest = stable_live_digest(live_document)
-        benchmark = build_benchmark_document(config)
-        bench_digest = stable_benchmark_digest(benchmark)
         state = db.public_dash_state()
         live_changed = state is None or state["live_hash"] != live_digest
-        bench_changed = state is None or state["benchmark_hash"] != bench_digest
+        # Frozen leaves the published benchmark.json exactly as it is, whatever HUNTER_BENCH_DIR holds.
+        if getattr(config, "dash_benchmark", "publish") == "frozen":
+            benchmark, bench_digest, bench_changed = {}, "", False
+        else:
+            benchmark = build_benchmark_document(config)
+            bench_digest = stable_benchmark_digest(benchmark)
+            bench_changed = state is None or state["benchmark_hash"] != bench_digest
         uploader = client if client is not None else make_r2_client(config, timeout=UPLOAD_TIMEOUT_S)
         bucket = config.feed_r2_bucket
         live_uploads: list[tuple[str, bytes, str]] = []
