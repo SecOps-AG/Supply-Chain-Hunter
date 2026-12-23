@@ -445,11 +445,20 @@ def test_classify_job_stores_manifest_and_full_diff(tmp_path):
     assert evidence["diff_excerpt"].find("[dependency_delta]") < evidence["diff_excerpt"].find("package.json")
 
 
-def test_run_agent_cli_passes_api_key_and_default_model(monkeypatch):
+def test_run_agent_cli_passes_api_key_in_env_only_and_default_model(monkeypatch):
     from hunter.config import DEFAULT_SMART_MODEL
     from hunter.investigate import AGENT_LAUNCH_PROMPT, run_agent_cli
 
     monkeypatch.setenv("CURSOR_API_KEY", "cursor-test-key")
+    monkeypatch.setenv("PATH", "/usr/bin")
+    for name, value in {
+        "HUNTER_WEBHOOK_SECRET": "fake-webhook-secret",
+        "HUNTER_R2_SECRET_ACCESS_KEY": "fake-r2-secret",
+        "GITHUB_TOKEN": "fake-github-token",
+        "OPENROUTER_API_KEY": "fake-openrouter-key",
+        "ANTHROPIC_API_KEY": "fake-anthropic-key",
+    }.items():
+        monkeypatch.setenv(name, value)
     captured = {}
 
     def fake_run(argv, **kwargs):
@@ -480,9 +489,12 @@ def test_run_agent_cli_passes_api_key_and_default_model(monkeypatch):
         "text",
         "--model",
         "composer-2.5",
-        "--api-key",
-        "cursor-test-key",
     ]
+    assert not any("fake-" in part or "cursor-test-key" in part for part in captured["argv"])
+    env = captured["kwargs"]["env"]
+    assert env["CURSOR_API_KEY"] == "cursor-test-key"
+    assert env["PATH"] == "/usr/bin"
+    assert not any(value.startswith("fake-") for value in env.values())
 
 
 def test_prompt_larger_than_128_kib_is_a_file_not_an_argument(monkeypatch):

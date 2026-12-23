@@ -6,8 +6,9 @@ reply comes back as JSON. The CLI runs in an empty temporary folder with every t
 off, so it only reads the text it is given.
 
 Sign-in comes from the subscription: ``CLAUDE_CODE_OAUTH_TOKEN`` (made with
-``claude setup-token``) or the CLI's own saved login. API key variables are removed from
-the child's environment, so a call can never be billed to an API key by accident.
+``claude setup-token``) or the CLI's own saved login. The child's environment is built
+from an allowlist (see ``hunter.child_env``), and API key variables are removed from it,
+so a call can never be billed to an API key by accident.
 
 When the subscription's usage limit is reached, the CLI says so and the call raises
 ``SubscriptionLimit``. Reviews then wait until the limit resets; nothing falls back to
@@ -24,6 +25,7 @@ import tempfile
 import threading
 from datetime import datetime, timedelta, timezone
 
+from hunter.child_env import child_env as build_child_env
 from hunter.llm import CLAUDE_CLI_BACKEND, SYSTEM_PROMPT, ModelCallError
 
 __all__ = ["CLAUDE_CLI_BACKEND", "SubscriptionLimit", "call_claude_cli", "held_until"]
@@ -92,9 +94,17 @@ def limit_reset_time(text: str, now: datetime | None = None) -> datetime:
     return moment + DEFAULT_LIMIT_HOLD
 
 
+# The subscription sign-in and the CLI's own settings; nothing else from Hunter's environment.
+CLAUDE_CREDENTIAL_ENV = ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR")
+CLAUDE_SETTING_PREFIXES = ("CLAUDE_CODE_",)
+
+
 def child_env(base: dict[str, str] | None = None) -> dict[str, str]:
-    """The environment for ``claude``: the subscription sign-in stays, API billing variables go."""
-    env = dict(os.environ if base is None else base)
+    """The environment for ``claude``: an allowlist plus the subscription sign-in. API billing variables go.
+
+    Other secrets in Hunter's environment (webhook, storage, GitHub, other providers) are not passed.
+    """
+    env = build_child_env(CLAUDE_CREDENTIAL_ENV, base=base, prefixes=CLAUDE_SETTING_PREFIXES)
     for name in BILLING_ENV:
         env.pop(name, None)
     return env
