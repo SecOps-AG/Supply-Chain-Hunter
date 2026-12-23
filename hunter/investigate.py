@@ -22,6 +22,7 @@ from hunter.config import (
 from hunter.db import Database, utcnow
 from hunter.inventory.scope import alert_in_scope, watch_context
 from hunter.lessons import lesson_section, record_overturn, sop_text
+from hunter.child_env import child_env as build_child_env
 from hunter.claude_cli import SubscriptionLimit, call_claude_cli, held_until
 from hunter.llm import (
     CLAUDE_CLI_BACKEND,
@@ -403,7 +404,18 @@ def enqueue_investigation(
     return db.enqueue_investigation(payload["idempotency_key"], dump_body(payload).decode("utf-8"), when=when)
 
 
+# The Cursor agent's own key and settings; nothing else from Hunter's environment.
+CURSOR_CREDENTIAL_ENV = ("CURSOR_API_KEY",)
+CURSOR_SETTING_PREFIXES = ("CURSOR_",)
+
+
 def run_override_command(command: str, body: bytes, timeout: float) -> str:
+    """Run the operator's own investigation command.
+
+    Unlike the model CLIs, this command inherits Hunter's whole environment, because an
+    operator's script may need any of it. Keep secrets it does not need out of that
+    environment, or wrap the command so it clears them.
+    """
     argv = shlex.split(command)
     if not argv:
         raise RuntimeError("investigation command is empty")
@@ -440,9 +452,8 @@ def run_agent_cli(
         "--model",
         model,
     ]
-    api_key = os.environ.get("CURSOR_API_KEY", "").strip()
-    if api_key:
-        argv.extend(["--api-key", api_key])
+    # The key goes in the environment (CURSOR_API_KEY), never on the command line,
+    # where other local processes can read it.
     run_dir = workspace
     temp_dir: tempfile.TemporaryDirectory[str] | None = None
     if run_dir is None:
@@ -457,7 +468,7 @@ def run_agent_cli(
                 capture_output=True,
                 timeout=timeout,
                 check=False,
-                env=os.environ.copy(),
+                env=build_child_env(CURSOR_CREDENTIAL_ENV, prefixes=CURSOR_SETTING_PREFIXES),
             )
         except FileNotFoundError as exc:
             raise RuntimeError(CURSOR_CLI_MISSING) from exc

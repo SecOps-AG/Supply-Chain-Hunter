@@ -62,6 +62,44 @@ def test_api_billing_variables_are_removed_and_the_subscription_token_stays():
     assert env["PATH"] == "/usr/bin"
 
 
+def test_unrelated_secrets_do_not_reach_the_claude_cli():
+    env = child_env(
+        {
+            "CLAUDE_CODE_OAUTH_TOKEN": "subscription",
+            "PATH": "/usr/bin",
+            "HOME": "/home/hunter",
+            "HTTPS_PROXY": "http://proxy.local:3128",
+            "LC_ALL": "C.UTF-8",
+            "HUNTER_WEBHOOK_SECRET": "fake-webhook-secret",
+            "HUNTER_R2_SECRET_ACCESS_KEY": "fake-r2-secret",
+            "GITHUB_TOKEN": "fake-github-token",
+            "CURSOR_API_KEY": "fake-cursor-key",
+            "OPENROUTER_API_KEY": "fake-openrouter-key",
+        }
+    )
+    assert env == {
+        "CLAUDE_CODE_OAUTH_TOKEN": "subscription",
+        "PATH": "/usr/bin",
+        "HOME": "/home/hunter",
+        "HTTPS_PROXY": "http://proxy.local:3128",
+        "LC_ALL": "C.UTF-8",
+    }
+
+
+def test_passthrough_list_adds_named_variables_only():
+    env = child_env(
+        {
+            "HUNTER_CHILD_ENV_PASSTHROUGH": "NODE_OPTIONS, EXTRA_SETTING",
+            "NODE_OPTIONS": "--max-old-space-size=4096",
+            "EXTRA_SETTING": "1",
+            "GITHUB_TOKEN": "fake-github-token",
+        }
+    )
+    assert env["NODE_OPTIONS"] == "--max-old-space-size=4096"
+    assert env["EXTRA_SETTING"] == "1"
+    assert "GITHUB_TOKEN" not in env
+
+
 def test_reply_text_is_read_from_json():
     assert parse_reply(_ok("Verdict: benign\nnothing new")) == "Verdict: benign\nnothing new"
 
