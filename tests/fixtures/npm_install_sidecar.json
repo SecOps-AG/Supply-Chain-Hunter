@@ -15,6 +15,6 @@
     "package.json": "{\n  \"name\": \"widget\",\n  \"version\": \"1.0.1\",\n  \"main\": \"index.js\",\n  \"scripts\": {\"install\": \"node install.js\"}\n}\n",
     "index.js": "function add(a, b) {\n  return a + b;\n}\nmodule.exports = add;\n",
     "install.js": "function ready() {\n  return true;\n}\nmodule.exports = ready;\n",
-    "addon.bin": "marker-bytes\n"
+    "addon.bin": "[binary-or-media-file]\nkind: binary\nbytes: 4096\nextension: .bin\nheader: none\n"
   }
 }

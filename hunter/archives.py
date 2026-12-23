@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import re
 import tarfile
 import tempfile
 import zipfile
@@ -260,6 +261,117 @@ def decode_utf16(sample: bytes) -> str | None:
     return text
 
 
+# Markers put into file text when the bytes look like they hide code. A file is
+# classified by its content, not its extension or a single NUL byte, so code in a
+# file named like an image, or with a NUL in a comment, is still read.
+NUL_PLACEHOLDER = "[hunter:nul]"
+DISGUISED_TEXT_MARKER = "[hunter:text-in-binary-file]"
+APPENDED_TEXT_MARKER = "[hunter:text-after-binary-data]"
+HIDDEN_CODE_MARKERS = (NUL_PLACEHOLDER, DISGUISED_TEXT_MARKER, APPENDED_TEXT_MARKER)
+# Code files whose text is always kept, even with NUL bytes in them.
+SOURCE_SUFFIXES = {
+    ".py",
+    ".pyw",
+    ".pth",
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".ts",
+    ".tsx",
+    ".mts",
+    ".cts",
+    ".json",
+    ".sh",
+    ".bash",
+    ".ps1",
+    ".bat",
+    ".cmd",
+    ".vbs",
+    ".rb",
+    ".php",
+    ".pl",
+    ".lua",
+    ".rs",
+}
+TEXT_PROBE_BYTES = 64 * 1024
+# At most this share of NUL bytes, and at least this share of clean characters, for text.
+TEXT_MAX_NUL_SHARE = 0.01
+TEXT_MIN_CLEAN_SHARE = 0.95
+# A text run at the end of binary data at least this long is shown as appended text.
+APPENDED_TEXT_MIN_BYTES = 128
+_BAD_TEXT_CHARS = re.compile("[\x01-\x08\x0e-\x1a\x1c-\x1f\x7f\ufffd]")
+_TAIL_TEXT_BYTES = frozenset(b"\t\n\r" + bytes(range(0x20, 0x7F)))
+
+
+def looks_like_text(sample: bytes) -> bool:
+    """True when the bytes near the start decode as text: few NULs, few control or broken characters."""
+    probe = sample[:TEXT_PROBE_BYTES]
+    if not probe:
+        return True
+    if probe.count(0) > max(8, int(len(probe) * TEXT_MAX_NUL_SHARE)):
+        return False
+    body = probe.replace(b"\x00", b"")
+    text = body.decode("utf-8", errors="replace")
+    if len(sample) > len(probe):
+        # The probe can end inside a multi-byte character.
+        text = text.rstrip("\ufffd")
+    if not text:
+        return True
+    bad = len(_BAD_TEXT_CHARS.findall(text))
+    return (len(text) - bad) / len(text) >= TEXT_MIN_CLEAN_SHARE
+
+
+def appended_text(sample: bytes) -> str:
+    """Printable text at the end of binary data, such as code after the end of an image."""
+    if executable_header_name(sample):
+        return ""
+    start = len(sample)
+    while start > 0 and sample[start - 1] in _TAIL_TEXT_BYTES:
+        start -= 1
+    tail = sample[start:]
+    if len(tail.strip()) < APPENDED_TEXT_MIN_BYTES:
+        return ""
+    return tail.decode("ascii")
+
+
+# Start bytes of real media and binary formats. Such a file stays summarised; only text
+# after its binary data (code appended to an image) is shown.
+_BINARY_MAGIC = (
+    b"\x89PNG\r\n\x1a\n",
+    b"\xff\xd8\xff",
+    b"GIF87a",
+    b"GIF89a",
+    b"RIFF",
+    b"ID3",
+    b"\xff\xfb",
+    b"OggS",
+    b"fLaC",
+    b"BM",
+    b"\x00\x00\x01\x00",
+    b"%PDF-",
+    b"wOFF",
+    b"wOF2",
+    b"\x00\x01\x00\x00",
+    b"OTTO",
+)
+
+
+def has_binary_magic(sample: bytes) -> bool:
+    if executable_header_name(sample):
+        return True
+    if sample.startswith(_BINARY_MAGIC):
+        return True
+    return len(sample) >= 12 and sample[4:8] == b"ftyp"
+
+
+def _keeps_text(path: Path, sample: bytes) -> bool:
+    """Code files keep their text whatever bytes they hold."""
+    if path.suffix.lower() in SOURCE_SUFFIXES or path.name.lower() == "package.json":
+        return True
+    return sample.lstrip(b"\xef\xbb\xbf").startswith(b"#!")
+
+
 def read_file_text_info(path: Path) -> tuple[str, bool]:
     """File text as `read_file_text` gives it, and whether it was decoded from UTF-16."""
     size = path.stat().st_size
@@ -267,16 +379,23 @@ def read_file_text_info(path: Path) -> tuple[str, bool]:
     with path.open("rb") as handle:
         sample = handle.read(limit)
     suffix = path.suffix.lower()
-    if suffix in BINARY_SUFFIXES:
-        return describe_binary(path, sample, size), False
+    binary_name = suffix in BINARY_SUFFIXES
     utf16 = False
-    if b"\x00" in sample:
-        decoded = decode_utf16(sample)
-        if decoded is None:
-            return describe_binary(path, sample, size), False
-        text, utf16 = decoded, True
-    else:
+    if b"\x00" not in sample and not binary_name:
         text = sample.decode("utf-8", errors="replace")
+    else:
+        decoded = decode_utf16(sample) if b"\x00" in sample else None
+        if decoded is not None:
+            text, utf16 = decoded, True
+        elif _keeps_text(path, sample) or (not has_binary_magic(sample) and looks_like_text(sample)):
+            text = sample.decode("utf-8", errors="replace").replace("\x00", NUL_PLACEHOLDER)
+        else:
+            tail = appended_text(sample)
+            if not tail:
+                return describe_binary(path, sample, size), False
+            return f"{APPENDED_TEXT_MARKER} {suffix or 'none'}\n{tail}", False
+        if binary_name:
+            text = f"{DISGUISED_TEXT_MARKER}\n{text}"
     if len(sample) < size:
         return text + FILE_CUT_MARKER, utf16
     return text, utf16
@@ -285,7 +404,10 @@ def read_file_text_info(path: Path) -> tuple[str, bool]:
 def read_file_text(path: Path) -> str:
     """Read one extracted file. Binary and media files become a short marker.
 
-    UTF-16 text is decoded, so a UTF-16 script is read like any other.
+    A file is judged by its bytes. Text in a file named like an image or binary
+    starts with DISGUISED_TEXT_MARKER, a NUL byte in text becomes NUL_PLACEHOLDER,
+    and printable text after binary data (an image with code appended) is shown
+    after APPENDED_TEXT_MARKER. UTF-16 text is decoded, so a UTF-16 script is read like any other.
     A text file longer than the byte cap is cut and ends with FILE_CUT_MARKER
     so the release is sent to review unread instead of scored as a full read.
     """

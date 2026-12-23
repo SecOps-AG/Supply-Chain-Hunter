@@ -18,6 +18,7 @@ from hunter.bands import (
 )
 from hunter.features import extract_features
 from hunter.head import feature_vector, load_head
+from hunter.hidden_code import HIDDEN_CODE_PREFIXES
 from hunter.jev import (
     STATE_TOKEN_BUDGET,
     JevResult,
@@ -238,7 +239,7 @@ _WARNING_SIGNALS = frozenset(
         "sdist_dropped",
     }
 )
-_WARNING_PREFIXES = (
+_WARNING_PREFIXES = HIDDEN_CODE_PREFIXES + (
     "rule:",
     "unscanned:",
     "phantom_runtime_dependency:",
@@ -267,7 +268,7 @@ _ROUTE_STRUCTURAL = frozenset(
         "rule_malicious",
     }
 )
-_ROUTE_STRUCTURAL_PREFIXES = (
+_ROUTE_STRUCTURAL_PREFIXES = HIDDEN_CODE_PREFIXES + (
     "phantom_runtime_dependency:",
     "dependency_typosquat:",
     "typosquat_name:",
@@ -1069,6 +1070,10 @@ def _classify_aligned(
     if code.package_typosquat and cause in ("", "unknown"):
         cause = "typosquat_name"
     if code.new_binary and band == "benign":
+        band = "review"
+        probability = max(probability, REVIEW_THRESHOLD)
+    if code.hidden_code and band == "benign":
+        # Code hidden in a binary-looking file goes to Triage whatever Scout said.
         band = "review"
         probability = max(probability, REVIEW_THRESHOLD)
     if band == "benign":
