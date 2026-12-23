@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from pathlib import PurePosixPath
 
 from hunter.archives import BINARY_MARKER, BINARY_SUFFIXES
+from hunter.hidden_code import hidden_text_kind, loads_binary_file, scans_for_loaders
 from hunter.models import FileDiff
 from hunter.patterns import (
     CREDENTIAL,
@@ -270,8 +271,13 @@ def is_shebang_script(path: str, text: str) -> bool:
 
 
 def is_binary_media(path: str, text: str = "") -> bool:
-    if text.startswith(BINARY_MARKER):
-        return True
+    """True when the archive reader summarised the bytes. With no text, the extension decides.
+
+    Text the reader kept from a file named like an image or binary is not media:
+    it is read like code.
+    """
+    if text:
+        return text.startswith(BINARY_MARKER)
     return PurePosixPath(path).suffix.lower() in BINARY_SUFFIXES
 
 
@@ -315,7 +321,10 @@ def categorize(path: str, added: str, new_text: str, is_new_file: bool) -> str |
         return "install_scripts"
     if is_startup_hook(path, new_text if is_new_file else added):
         return "install_scripts"
-    if is_binary_media(path, new_text) or is_binary_media(path, added):
+    if hidden_text_kind(path, new_text) or (scans_for_loaders(path, new_text) and loads_binary_file(added)):
+        # Code hidden in a binary-looking file, or code that loads one: always read.
+        return "suspicious_source" if is_source(path) else "suspicious_payload"
+    if is_binary_media(path, new_text if new_text else added):
         return "binary_media"
     if _is_generated_noise(path):
         hostile = _encoded_payload(sample) if (is_source_map(path) or is_type_declaration(path)) else actionable_literal(sample)

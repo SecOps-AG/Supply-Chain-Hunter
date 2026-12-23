@@ -50,6 +50,10 @@ def _score(old, new, meta=None):
     )
 
 
+# What the archive reader gives for a native binary with no known header: a summary, not the bytes.
+_NATIVE_SUMMARY = "[binary-or-media-file]\nkind: binary\nbytes: 4096\nextension: .bin\nheader: none\n"
+
+
 def _ordinary() -> str:
     return "function add(a, b) {\n  return a + b;\n}\nmodule.exports = add;\n"
 
@@ -261,7 +265,7 @@ def test_native_rebuild_with_new_binaries_does_not_floor():
     new = {
         "package.json": '{"name":"widget","version":"1.0.1","scripts":{"install":"node-gyp-build"}}\n',
         "index.js": _ordinary(),
-        "prebuilds/linux-x64/addon.bin": "marker-bytes\n",
+        "prebuilds/linux-x64/addon.bin": _NATIVE_SUMMARY,
     }
     result = _score(old, new)
     assert "binary_media_change" in result.signals
@@ -278,7 +282,7 @@ def test_native_rebuild_that_also_names_a_new_script_still_floors():
         "package.json": '{"name":"widget","version":"1.0.1","scripts":{"install":"node-gyp-build && node install.js"}}\n',
         "index.js": _ordinary(),
         "install.js": "function ready() {\n  return true;\n}\n",
-        "prebuilds/linux-x64/addon.bin": "marker-bytes\n",
+        "prebuilds/linux-x64/addon.bin": _NATIVE_SUMMARY,
     }
     result = _score(old, new)
     assert "install_sidecar" in result.signals
@@ -293,7 +297,7 @@ def test_binary_change_with_a_lifecycle_edit_floors_without_a_new_script():
     new = {
         "package.json": '{"name":"widget","version":"1.0.1","scripts":{"install":"node -e \\"process.exit(0)\\""}}\n',
         "index.js": _ordinary(),
-        "addon.bin": "marker-bytes\n",
+        "addon.bin": _NATIVE_SUMMARY,
     }
     result = _score(old, new)
     assert "install_sidecar" in result.signals
@@ -449,7 +453,7 @@ def test_pypi_does_not_strip_a_directory_named_package():
 
 def test_sidecar_helper_ignores_a_lifecycle_edit_below_one():
     old = {"index.js": _ordinary()}
-    new = {"index.js": _ordinary(), "addon.bin": "marker-bytes\n"}
+    new = {"index.js": _ordinary(), "addon.bin": _NATIVE_SUMMARY}
     assert (
         install_sidecar_change(old, new, lifecycle_edits=0, binary_media_changes=1) is False
     )

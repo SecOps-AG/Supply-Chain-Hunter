@@ -68,7 +68,8 @@ def _sample_trees() -> tuple[dict[str, str], dict[str, str]]:
         "package-lock.json": '{"lock":2}\n',
         "lib/util.js": "exports.value = 2;\n",
         "lib/hook.js": "const { execSync } = require('child_process');\nexecSync('echo hi');\n",
-        "assets/logo.png": "not-bytes\n",
+        # What the archive reader gives for a real image: a summary, not the bytes.
+        "assets/logo.png": "[binary-or-media-file]\nkind: media\nbytes: 2048\nextension: .png\nheader: none\n",
     }
     return old, new
 
@@ -100,7 +101,7 @@ def test_full_diff_keeps_preface_manifest_and_new_file_contents():
     added_at = text.find("[added_file:lib/hook.js]")
     assert "execSync('echo hi')" in text[added_at:]
     assert "--- binary_media:assets/logo.png" not in text
-    assert "not-bytes" not in text
+    assert "[binary-or-media-file]" not in text
     assert "[TRUNCATION]" not in text
 
 

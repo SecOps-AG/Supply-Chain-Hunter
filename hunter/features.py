@@ -6,6 +6,7 @@ import json
 import re
 
 from hunter.behavior import find_behavior_chains
+from hunter.hidden_code import hidden_code_findings
 from hunter.models import CodeFeatures, FileDiff, ReleaseMeta
 from hunter.patterns import (
     CLOUD,
@@ -1030,6 +1031,7 @@ def extract_features(
         behavior_chains=behavior_chains,
         runtime_behavior_chains=runtime_behavior_chains,
         new_binary=new_executable_binary(old_files, new_files),
+        hidden_code=hidden_code_findings(old_files, new_files, kept, added_install_commands(old_files, new_files)),
         outside_package_files=outside_package_files(old_files, new_files, meta.name),
         wheel_only_files=wheel_only_files(old_files, new_files),
         sdist_dropped=sdist_dropped(old_files, new_files),

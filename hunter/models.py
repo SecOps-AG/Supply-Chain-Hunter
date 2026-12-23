@@ -63,6 +63,8 @@ class CodeFeatures:
     wheel_only_files: list[str] = field(default_factory=list)
     sdist_dropped: bool = False
     build_config_changes: list[str] = field(default_factory=list)
+    # Code in a binary-looking file, or code that loads one (see hunter.hidden_code).
+    hidden_code: list[str] = field(default_factory=list)
     rule_report: RuleReport | None = None
 
     @property
@@ -89,6 +91,7 @@ class CodeFeatures:
             or self.wheel_only_files
             or self.sdist_dropped
             or self.build_config_changes
+            or self.hidden_code
         )
 
     def static_alert(self) -> bool:
@@ -159,6 +162,7 @@ class CodeFeatures:
         if self.build_config_changes:
             shown = ",".join(self.build_config_changes[:4])
             signals.append(f"build_config_change:{shown}")
+        signals.extend(self.hidden_code[:8])
         if self.rule_report is not None:
             signals.extend(self.rule_report.signals())
         return signals
